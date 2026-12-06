@@ -1,2 +1,5 @@
 2bfa763dedda8a808cf4c82181f06efab2581c9ef8e7e263f0e654162cc8ad7a  build-sm90-only.patch
 2413f91a510a0162a8d2a6b6d18ee4dbb817bc002ecb46c5f82f8cb6e8e625e4  r0065-deterministic-particles-v2.patch
+0b690f7719f4c9b01f92bd745c241e5ba1ce7142dbbf88c85a6b5d7669e892f0  gpu1-01-broadphase-direct-api-pose.patch
+09600de7b8dec0344be3bb8b5fde03f51e0d1aec60b9401be2dc88ea7be196e9  gpu1-02-direct-api-host-transform-cache.patch
+1ca9da0445cfb29bfa8b96b84128235bcff19dd4f16b428758563b0855964b37  gpu1-03-omni-particles-under-suppressed-readback.patch

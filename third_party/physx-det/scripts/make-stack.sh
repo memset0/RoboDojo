@@ -15,6 +15,8 @@
 #
 # Environment (optional):
 #   WORK_DIR, PHYSX_SRC   as for build-physx.sh
+#   PHYSX_STACK           the stack that was built (det2, gpu1 or none; default det2); the checkout must carry exactly
+#                         its patches. SOURCE.txt records it and the hashes of its patches.
 #   ISAACSIM_PREFIX       a Python environment with isaacsim 5.1.0 installed; if set, check that each extension of
 #                         the stack has exactly one 107.3.26 counterpart there
 set -euo pipefail
@@ -42,11 +44,15 @@ export GIT_OPTIONAL_LOCKS=0   # read the source checkout without refreshing its 
 
 log() { echo "[make-stack] $(date -u +%FT%TZ) $*"; }
 die() { echo "[make-stack] ERROR: $*" >&2; exit 1; }
+# shellcheck source=stacks.sh
+source "$HERE/stacks.sh"
+resolve_stack || die "bad stack selection"
 
 if [[ -e $S ]]; then die "$S exists"; fi
 [[ -d $B ]] || die "no $B: run build-omni.sh first"
 [[ -f $GPU ]] || die "no $GPU: run build-physx.sh first"
 [[ $(git -C "$PHYSX_SRC" rev-parse HEAD) == "$TAG_COMMIT" ]] || die "$PHYSX_SRC is not at $TAG_COMMIT"
+check_applied "$PATCHES" "$PHYSX_SRC" "$PHYSX_STACK" || die "set PHYSX_STACK to the stack that was built"
 for n in $EXTS; do [[ -d $B/$n ]] || die "extension $n missing in $B"; done
 if [[ -n ${ISAACSIM_PREFIX:-} ]]; then
   X=$ISAACSIM_PREFIX/$SP/isaacsim/extscache
@@ -77,10 +83,11 @@ fi
 dirty=$(git -C "$PHYSX_SRC" status --porcelain --untracked-files=no -- physx omni/extensions omni/include | wc -l)
 {
   echo "tag: $TAG ($TAG_COMMIT)"
+  echo "stack: $PHYSX_STACK"
   echo "created: $(date -u +%FT%TZ)"
   echo "extensions: $(echo $EXTS | wc -w), versions rewritten 107.3.0-oss.N -> $EXT_VERSION"
   echo "modified_source_files: $dirty"
-  (cd "$PATCHES" && sha256sum ./*.patch) | sed 's/^/patch_file: /'
+  (cd "$PATCHES" && sha256sum ./build-sm90-only.patch $(stack_patches "$PHYSX_STACK" | sed 's#^#./#')) | sed 's/^/patch_file: /'
   git -C "$PHYSX_SRC" diff "$TAG_COMMIT" -- physx omni/extensions omni/include | sha256sum | sed 's/ .*//; s/^/source_diff_sha256: /'
   grep -h 'GENERATE_ARCH_CODE_LIST' -m1 "$PHYSX_SRC/physx/source/compiler/cmakegpu/CMakeLists.txt" | sed 's/^[[:space:]]*/gpu_architectures: /'
   echo "plugin_sha256: $(sha256sum < "$S/exts/omni.physx/bin/libomni.physx.plugin.so" | cut -c1-64)"

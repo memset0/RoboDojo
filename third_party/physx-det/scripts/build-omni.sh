@@ -7,6 +7,8 @@
 #
 # Environment (all optional; use the same values as for build-physx.sh):
 #   WORK_DIR, PHYSX_SRC, JOBS, PM_PACKAGES_ROOT
+#   PHYSX_STACK   the stack build-physx.sh prepared (det2, gpu1 or none; default det2). The checkout must carry
+#                 exactly that stack's patches; for gpu1 that includes the omni.physx patch gpu1-03.
 #
 # Needs network access: packman fetches the Kit SDK and other build dependencies (about 13 GB of package cache), and
 # the omni.physx.foundation step pulls the five extensions NVIDIA does not build from source in this repository
@@ -24,12 +26,19 @@ export PM_PACKAGES_ROOT=${PM_PACKAGES_ROOT:-$WORK_DIR/packman-repo}
 
 log() { echo "[build-omni] $(date -u +%FT%TZ) $*"; }
 die() { echo "[build-omni] ERROR: $*" >&2; exit 1; }
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PATCHES=$(cd "$HERE/../patches" && pwd)
+# shellcheck source=stacks.sh
+source "$HERE/stacks.sh"
+resolve_stack || die "bad stack selection"
 
 O=$PHYSX_SRC/omni
 GPU=$PHYSX_SRC/physx/bin/linux.x86_64/checked/libPhysXGpu_64.so
 [[ -d $O ]] || die "no $O (set PHYSX_SRC to the checkout used by build-physx.sh)"
 [[ $(git -C "$PHYSX_SRC" rev-parse HEAD) == "$TAG_COMMIT" ]] || die "$PHYSX_SRC is not at $TAG_COMMIT"
 [[ -f $GPU ]] || die "no $GPU: run build-physx.sh first"
+check_applied "$PATCHES" "$PHYSX_SRC" "$PHYSX_STACK" || die "set PHYSX_STACK as for build-physx.sh"
+log "stack $PHYSX_STACK"
 mkdir -p "$WORK_DIR/logs"
 
 # 1. fetch the build dependencies and generate makefiles; --devphysx links _build/target-deps/physx to ../physx

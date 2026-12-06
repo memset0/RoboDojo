@@ -7,15 +7,20 @@ patch for NVIDIA PhysX 5.6.1 and the scripts to build and install a replacement 
 
 No binaries are included. The omni.physx build pulls NVIDIA-licensed prebuilt Kit extensions, so you build it locally.
 
+Branch `native-gpu-1204` adds **native GPU physics**: every RoboDojo task runs on `cuda:0`, with three more patches to
+the same PhysX / omni.physx build (stack `gpu1`) and three RoboDojo commits. See [Native GPU](#native-gpu-cuda0-for-every-task).
+
 ## RoboDojo versions
 
-| Branch | RoboDojo base |
-|---|---|
-| `det-physx-a2bf7a7` | `a2bf7a7e640eea2d9df9e8d8b967c809d079ad13` (2026-12-04) |
-| `det-physx-f57e163` | `f57e1633ffed59761bc8e568cfe7530c4b33381c` (before 2026-12-04) |
+| Branch | RoboDojo base | Stacks it builds |
+|---|---|---|
+| `det-physx-a2bf7a7` | `a2bf7a7e640eea2d9df9e8d8b967c809d079ad13` (2026-12-04) | `det2` |
+| `det-physx-f57e163` | `f57e1633ffed59761bc8e568cfe7530c4b33381c` (before 2026-12-04) | `det2` |
+| `native-gpu-1204` | `det-physx-a2bf7a7` plus native GPU (three RoboDojo commits, the `gpu1` patches) | `det2`, `gpu1` |
 
-The two branches carry the same files. Everything under `third_party/physx-det/` and `src/eval_client/physx_threads.py`
-is byte-identical. `src/eval_client/main.py` differs a lot between the two versions, so the 5-line hook sits at a
+The two `det-physx-*` branches carry the same files. Everything under `third_party/physx-det/` and
+`src/eval_client/physx_threads.py` is byte-identical. `native-gpu-1204` builds `det2` exactly as they do (same patch, same
+result) and adds the `gpu1` stack. `src/eval_client/main.py` differs a lot between the two versions, so the 5-line hook sits at a
 different line. In both, it runs right after `add_zero_delay_kit_args(args_cli)` and right before
 `AppLauncher(args_cli)`.
 
@@ -158,7 +163,8 @@ stock Isaac Sim logs the same lines on that version. We did not see it on `a2bf7
 
 Not verified:
 - a build from scratch by `build-physx.sh` and `build-omni.sh` on these branches (the stack came from the earlier build,
-  see above);
+  see above). On `native-gpu-1204` the `gpu1` stack was built from scratch; see
+  [Verified on `native-gpu-1204`](#verified-on-native-gpu-1204);
 - `--env` and `--restore`, conda environments, and the `Dockerfile` (only `--sibling` on a venv);
 - the rebuilt stack together with `main.py`: the replay runs used the checker's launcher, and the eval-client runs used
   stock Isaac Sim;
@@ -189,6 +195,104 @@ Not verified:
   longer.
 - Isaac Sim 5.1.0 (omni.physx 107.3.26) only.
 
+## Native GPU (`cuda:0` for every task)
+
+Branch `native-gpu-1204`. RoboDojo takes the simulation device from the environment config key `device` (`BaseEnv`,
+default `cpu`). On `cuda:0`, stock Isaac Sim 5.1 with RoboDojo 12-04 breaks four kinds of scene. This branch fixes them in
+PhysX, omni.physx and RoboDojo, so every task can run on `cuda:0`. The determinism fix stays on: `gpu1` contains `det2`.
+
+### What `cuda:0` changes
+
+On both devices `BaseEnv.setup_physics` calls `overwrite_gpu_setting(1)`, so PhysX dynamics run on the GPU either way.
+`cuda:0` adds Fabric, the GPU broadphase and `/physics/suppressReadback`. omni.physx turns suppressed readback with GPU
+dynamics into PhysX's direct GPU API (`PxSceneFlag::eENABLE_DIRECT_GPU_API`). Under it, in the 5.6.1 tag:
+
+- the host copies of body transforms are not read back from the GPU;
+- contact-report flags are removed from every rigid pair, so contact reports stay empty;
+- omni.physx does not fetch particle data (fluid and particle cloth) back to USD;
+- a pose write through the direct API marks disabled colliders as updated for the broadphase, which corrupts slot 0
+  of the GPU broadphase.
+
+### The fixes
+
+| Change | In | What it does |
+|---|---|---|
+| `gpu1-01` | `libPhysXGpu_64.so` | `setRigidDynamicGlobalPose` marks a shape as updated only if it is a simulation or trigger shape, as `updateTransformCacheAndBoundArrayLaunch` already does. Without it, an arm can miss the table, and a late-spawned object can fall through it |
+| `gpu1-02` | `libPhysXGpu_64.so` | `PxgSimulationCore::gpuMemDmaBack` copies the GPU transform cache to the host under the direct GPU API too (about 32 bytes per shape per step). The CPU fallback narrowphase reads that cache. It handles contact modification (the conveyor belt's surface velocity) and every mesh that could not be cooked for GPU collision (seen: the toaster, the egg holder, the conveyor, the grasp basket, organize_table's drawer and mouse mat) |
+| `gpu1-03` | `libomni.physx.plugin.so` | `fetchParticles` still downloads particle positions under suppressed readback if `/physics/updateParticlesToUsd` is set (RoboDojo's `FluidObject` sets it), and writes them to USD. Only such scenes pay for one copy of the particles per step |
+| RoboDojo `scene_manager` | `env/scene_manager/scene_manager.py` | creates fluid objects on CUDA. The guard that skipped them dates from the initial commit |
+| RoboDojo `placement_monitor` (two commits) | `env/scene_manager/placement_monitor.py` | on CUDA, reads item–support and item–finger contacts from `RigidContactView`s. With empty contact reports, organize_table's `is_released_and_supported` could never be true on `cuda:0` (new in 12-04) |
+
+Build the stack with `PHYSX_STACK=gpu1` ([Build](#build)) and install it like `det2`. Use it with 0 PhysX worker threads,
+as `det2`. `gpu1` replaces `det2`; it is never installed on top of it.
+
+### Results per task class
+
+Measured on 2026-12-06 on NVIDIA H200 GPUs, sm_90 builds, one episode per task. Each task ran on `cuda:0` (`gpu1` + this
+branch) and on `cpu` (stock Isaac Sim 5.1 and RoboDojo 12-04), with the same controls: a recorded episode where one
+exists, otherwise a scripted hold. Every run got the sanity scan described in
+[Verified on each branch](#verified-on-each-branch), and every run passed it on both devices. No articulation blew up.
+
+| Class | Tasks | Stock `cuda:0` | `gpu1` + this branch on `cuda:0` |
+|---|---|---|---|
+| Articulation | fill_egg_holder, make_toast, make_toast_random, press_by_number, store_laptop_and_headphones, store_laptop_and_headphones_random, swap_blocks | starts (12-04 reads articulation properties through `_to_numpy`); the egg holder's lid, a CPU-fallback mesh, lags `cpu` by up to 0.77 rad while the gripper pushes it shut | lid within 1e-3 rad of `cpu` except a one-tick snap on `cpu` (largest gap 0.043 rad); in the scripted holds, articulated-object joints within 2.2e-3 rad of `cpu`. make_toast's knob differs by 0.065 rad because it sleeps on `cpu` only (below) |
+| Conveyor | match_and_pick_from_conveyor, pick_from_conveyor_by_image | objects drop through the belt onto the frame and never move; the grasp basket falls to the floor | the belt carries every object 4.00 mm per control tick (0.1 m/s), as on `cpu`; largest gap to `cpu` 0.54 mm |
+| Fluid | pour_by_language, pour_liquid_into_cup, pour_liquid_into_cup_random | no liquid (skipped). Removing only the guard leaves the particles where they fell in USD, and the reset fails its stability check | every particle present (6,072 in pour_liquid_into_cup, 3 × 1,921 in pour_by_language); pour_liquid_into_cup succeeds at control tick 171 on both devices; liquid centroids within 0.3 mm of `cpu` at the end |
+| Placement contacts | organize_table | 0 of 100 ticks with a support contact | the same support contacts as `cpu`, tick for tick (100 of 100) |
+| Rigid, cloth | push_T, fold_clothes | already worked | bit-identical to `det2` alone (1,942 and 3,642 steps): the three patches change nothing in these episodes |
+
+**Determinism on `cuda:0`.** Two fresh processes with `gpu1`, same controls, full state hashed after every physics step
+as in [What is nondeterministic](#what-is-nondeterministic-in-stock-isaac-sim-51--robodojo): bit-identical for
+pour_liquid_into_cup (2,552 steps, particles included), fill_egg_holder (4,862), pick_from_conveyor_by_image (2,842),
+organize_table (1,842) and make_toast (3,842).
+
+**Reset in place, same layout.** A second reset in the same process on `cuda:0` works for pour_liquid_into_cup (succeeds
+at tick 171 again), fill_egg_holder, make_toast, pick_from_conveyor_by_image (every object within 1 µm of the first
+pass) and organize_table (its contacts still arrive). Objects that the robot handles end up mm to cm from where they were in the
+first pass (the bottle 6.3 mm, a pushed box 12.6 mm, a handled egg 44.5 mm); the others repeat to within µm.
+
+**`cpu` and `cuda:0` are never bit-identical.** The same controls diverge at the first step of the task reset, before
+any action:
+
+- the reset puts objects back slightly differently, so they start up to several mm apart (7.3 mm in make_toast), and
+  grasping or pushing amplifies that. The likely reason: the saved poses are written through USD and the CPU API on
+  `cpu`, and through the direct GPU API on `cuda:0`;
+- link poses are read back through different paths (at most 6e-8 m apart);
+- articulations fall asleep on `cpu` only, because the direct GPU API never copies sleep data back.
+
+Record and replay on one device.
+
+Not verified for native GPU:
+- more than one episode per task (an illegal-address crash reported for make_toast_random did not occur in our run);
+- a reset in place to a different layout, and assets spawned while the simulation runs;
+- that organize_table's contact views are released: they are not, so a process that resets very many times keeps
+  adding views;
+- `reset_drive_targets` writes USD drive targets, which the direct GPU API ignores; this did not show in the resets
+  above, but a layout change that changes an articulation's drives could carry targets over;
+- which of `gpu1-01` and `gpu1-02` changes organize_table and the egg-holder lid (no build with one of them alone);
+- rendering of liquid on `cuda:0`, GPUs other than H200, RoboDojo `f57e1633`, `src/eval_client/main.py` with `gpu1`,
+  and a full evaluation with a policy server.
+
+### Verified on `native-gpu-1204`
+
+Checked on 2026-12-06 on the branch's own files.
+
+- **Build from scratch.** `build-physx.sh`, `build-omni.sh` and `make-stack.sh` with `PHYSX_STACK=gpu1`, in a fresh
+  checkout of the tag (gcc 11.4, CUDA 12.8, `CUDA_ARCHS=90`, cmake 3.31), reproduced the stack that the runs above used.
+  The patches here differ from the ones that stack was built from in comment wording only.
+  - 1,133 of the 1,136 files are byte-identical, `libomni.physx.plugin.so` (`7971db9d…`) included.
+  - The other three are the libraries that nvcc builds: `libPhysXGpu_64.so` and the omni.physx.tensors and
+    omni.physx.fabric plugins. nvcc embeds the names of its temporary files, `tmpxft_<process id>_…`, so they change with
+    every build. The tensors and fabric plugins are identical once those names are masked.
+  - `libPhysXGpu_64.so` also records each CUDA source file's modification time and size in its line tables. A second
+    build, with the source files' times set to those of the original build tree, gave a library identical to the tested
+    one (`4f3fbbe1…`) once the `tmpxft` names are masked.
+  - The libraries also embed the absolute source path. A build elsewhere will not reproduce these sha256 values; compare
+    behaviour, not hashes.
+- **Replay.** push_T (seed 2, layout 5) and pour_liquid_into_cup (seed 1, layout 2) on `cuda:0` with 0 PhysX worker
+  threads, the tested `gpu1` stack and this branch's RoboDojo files gave the same state hash at every physics step as the
+  runs above (1,942 and 2,552 steps); success at control ticks 110 and 171; sanity scan passed.
+
 ## Build
 
 Tested toolchain: Linux x86_64, gcc 11.4, CUDA 12.8 (nvcc 12.8.61), cmake 3.31, git and git-lfs. The build needs about
@@ -201,7 +305,7 @@ export CUDA_HOME=/usr/local/cuda-12.8
 export CUDA_ARCHS=90                     # SASS for these SMs, PTX for the last one, e.g. 80,86,89,90
 S=third_party/physx-det/scripts
 
-$S/build-physx.sh                        # clone the tag, apply the patch, build the PhysX SDK (checked)
+$S/build-physx.sh                        # clone the tag, apply the stack's patches, build the PhysX SDK (checked)
 $S/build-omni.sh                         # build the omni.physx extensions against it
 $S/make-stack.sh $WORK_DIR/stack         # assemble the 31 extensions, SHA256SUMS, SOURCE.txt
 ```
@@ -209,7 +313,12 @@ $S/make-stack.sh $WORK_DIR/stack         # assemble the 31 extensions, SHA256SUM
 Options:
 - `build-physx.sh --prepare-only` applies the patches and writes the preset without building.
 - `PHYSX_SRC=<checkout>` uses an existing PhysX checkout; it must be at the tag commit.
-- `PHYSX_DET_PATCH=0` builds the unpatched tag, as a control.
+- `PHYSX_STACK` selects the stack (default `det2`); set it to the same value for all three scripts. `det2` applies the
+  determinism patch. `gpu1` (branch `native-gpu-1204`) applies it and the three `gpu1-*` patches, in that order; use it to
+  run every task on `cuda:0` ([Native GPU](#native-gpu-cuda0-for-every-task)). `none` builds the unpatched tag, as a
+  control; `PHYSX_DET_PATCH=0` still selects it.
+- A checkout must carry exactly the selected stack's patches. Use a fresh checkout of the tag per stack: the scripts
+  stop if the checkout carries another stack's patches.
 - `make-stack.sh` with `ISAACSIM_PREFIX=<env>` checks the stack against your Isaac Sim install.
 - After a patch change that touches only the GPU sources, re-run `build-physx.sh` and `make-stack.sh`. `make-stack.sh`
   takes `libPhysXGpu_64.so` from the SDK build, so `build-omni.sh` need not run again.
@@ -288,8 +397,12 @@ gets 0. We checked this for the eval client with `ROBODOJO_PHYSX_NUM_THREADS=kit
 | File | What |
 |---|---|
 | `patches/r0065-deterministic-particles-v2.patch` | the determinism patch, against tag `107.3-omni-and-physx-5.6.1`; six files under `physx/source/gpucommon` and `physx/source/gpusimulationcontroller` |
+| `patches/gpu1-01-broadphase-direct-api-pose.patch` | stack `gpu1`, GPU library: `setRigidDynamicGlobalPose` flags only broadphase shapes as updated |
+| `patches/gpu1-02-direct-api-host-transform-cache.patch` | stack `gpu1`, GPU library: copy the GPU transform cache to the host under the direct GPU API too |
+| `patches/gpu1-03-omni-particles-under-suppressed-readback.patch` | stack `gpu1`, `libomni.physx.plugin.so`: fetch particle sets to USD under suppressed readback |
 | `patches/build-sm90-only.patch` | build only: SASS and PTX for sm_90 in the reduced architecture list |
 | `patches/SHA256SUMS` | the scripts refuse patches that do not match it |
+| `scripts/stacks.sh` | the stacks (`det2`, `gpu1`, `none`) and their patches; sourced by the build scripts |
 | `scripts/build-physx.sh` | PhysX SDK: clone, patch, preset, `checked` build |
 | `scripts/build-omni.sh` | omni.physx extensions against that SDK (`--devphysx`) |
 | `scripts/make-stack.sh` | the 31-extension replacement set, with version rewrite and hashes; the GPU library comes from the SDK build |
@@ -300,6 +413,9 @@ Patch hashes (sha256):
 
 ```
 2413f91a510a0162a8d2a6b6d18ee4dbb817bc002ecb46c5f82f8cb6e8e625e4  r0065-deterministic-particles-v2.patch
+0b690f7719f4c9b01f92bd745c241e5ba1ce7142dbbf88c85a6b5d7669e892f0  gpu1-01-broadphase-direct-api-pose.patch
+09600de7b8dec0344be3bb8b5fde03f51e0d1aec60b9401be2dc88ea7be196e9  gpu1-02-direct-api-host-transform-cache.patch
+1ca9da0445cfb29bfa8b96b84128235bcff19dd4f16b428758563b0855964b37  gpu1-03-omni-particles-under-suppressed-readback.patch
 2bfa763dedda8a808cf4c82181f06efab2581c9ef8e7e263f0e654162cc8ad7a  build-sm90-only.patch
 ```
 

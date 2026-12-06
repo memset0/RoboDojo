@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Build the PhysX SDK (all targets, "checked" configuration) from NVIDIA's tag 107.3-omni-and-physx-5.6.1 with the
-# determinism patch applied. omni.physx links the checked static libraries, and the GPU library
-# (libPhysXGpu_64.so) must come from the same build, so build-omni.sh runs after this script.
+# source patches of one stack applied (stacks.sh: det2, gpu1 or none). omni.physx links the checked static libraries,
+# and the GPU library (libPhysXGpu_64.so) must come from the same build, so build-omni.sh runs after this script. This
+# script applies all of the stack's patches, including those for the omni.physx sources (gpu1-03), so that
+# build-omni.sh builds from the same patched checkout.
 #
 #   build-physx.sh                  prepare the source (patches, GPU architectures, preset), then build
 #   build-physx.sh --prepare-only   prepare the source only
@@ -13,8 +15,9 @@
 #   CUDA_HOME      CUDA toolkit providing bin/nvcc (tested: 12.8)           default: /usr/local/cuda
 #   CUDA_ARCHS     comma-separated SM versions to emit SASS for; PTX is     default: 90
 #                  emitted for the last one (e.g. "80,86,89,90")
-#   PHYSX_DET_PATCH  1: apply patches/r0065-deterministic-particles-v2.patch (default)
-#                    0: build the unpatched tag (control build)
+#   PHYSX_STACK    det2: patches/r0065-deterministic-particles-v2.patch          default: det2
+#                  gpu1: det2 + the three gpu1 patches (for cuda:0 physics; see stacks.sh)
+#                  none: the unpatched tag (control build; PHYSX_DET_PATCH=0 selects it too)
 #   JOBS           parallel make jobs                                        default: nproc
 #   PM_PACKAGES_ROOT  packman package cache                                  default: $WORK_DIR/packman-repo
 #   CC, CXX        host compilers (tested: gcc 11.4)                         default: gcc, g++
@@ -31,11 +34,12 @@ CMAKELISTS_GPU=physx/source/compiler/cmakegpu/CMakeLists.txt
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PATCHES=$(cd "$HERE/../patches" && pwd)
+# shellcheck source=stacks.sh
+source "$HERE/stacks.sh"
 WORK_DIR=$(realpath -m "${WORK_DIR:-$PWD/physx-det-work}")
 PHYSX_SRC=$(realpath -m "${PHYSX_SRC:-$WORK_DIR/PhysX}")
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 CUDA_ARCHS=${CUDA_ARCHS:-90}
-PHYSX_DET_PATCH=${PHYSX_DET_PATCH:-1}
 JOBS=${JOBS:-$(nproc)}
 export PM_PACKAGES_ROOT=${PM_PACKAGES_ROOT:-$WORK_DIR/packman-repo}
 export CC=${CC:-gcc} CXX=${CXX:-g++}
@@ -51,7 +55,7 @@ esac
 
 # ---- checks -------------------------------------------------------------------------------------------------------
 [[ $CUDA_ARCHS =~ ^[0-9]+(,[0-9]+)*$ ]] || die "CUDA_ARCHS must look like 90 or 80,86,90 (got '$CUDA_ARCHS')"
-[[ $PHYSX_DET_PATCH == 0 || $PHYSX_DET_PATCH == 1 ]] || die "PHYSX_DET_PATCH must be 0 or 1"
+resolve_stack || die "bad stack selection"
 if [[ $PREPARE_ONLY == 0 ]]; then
   [[ -x $CUDA_HOME/bin/nvcc ]] || die "no nvcc at $CUDA_HOME/bin/nvcc (set CUDA_HOME)"
   command -v cmake >/dev/null || die "cmake not found on PATH"
@@ -71,17 +75,21 @@ fi
 head=$(git -C "$PHYSX_SRC" rev-parse HEAD)
 [[ $head == "$TAG_COMMIT" ]] || die "$PHYSX_SRC is at $head, expected $TAG_COMMIT ($TAG)"
 
-# determinism patch: apply once; a re-run finds it applied
-DET=$PATCHES/r0065-deterministic-particles-v2.patch
-if git -C "$PHYSX_SRC" apply --check "$DET" 2>/dev/null; then
-  if [[ $PHYSX_DET_PATCH == 1 ]]; then git -C "$PHYSX_SRC" apply "$DET"; log "applied $(basename "$DET")"
-  else log "control build: determinism patch not applied"; fi
-elif git -C "$PHYSX_SRC" apply --reverse --check "$DET" 2>/dev/null; then
-  [[ $PHYSX_DET_PATCH == 1 ]] || die "the determinism patch is applied in $PHYSX_SRC; revert it for a control build (git apply -R)"
-  log "$(basename "$DET") already applied"
-else
-  die "$PHYSX_SRC has local changes that conflict with $(basename "$DET")"
-fi
+# source patches of the stack, in order: each is applied once; a re-run finds it applied. The checkout must end up
+# carrying exactly the stack's patches (a checkout prepared for another stack is refused).
+log "stack $PHYSX_STACK"
+while read -r p; do
+  [[ -n $p ]] || continue
+  if git -C "$PHYSX_SRC" apply --check "$PATCHES/$p" 2>/dev/null; then
+    git -C "$PHYSX_SRC" apply "$PATCHES/$p"; log "applied $p"
+  elif git -C "$PHYSX_SRC" apply --reverse --check "$PATCHES/$p" 2>/dev/null; then
+    log "$p already applied"
+  else
+    die "$PHYSX_SRC has local changes that conflict with $p"
+  fi
+done < <(stack_patches "$PHYSX_STACK")
+check_applied "$PATCHES" "$PHYSX_SRC" "$PHYSX_STACK" \
+  || die "use a fresh checkout of the tag for stack $PHYSX_STACK (or revert the other patches with git apply -R)"
 
 # GPU architectures: reset the file to the tag, then reduce the architecture list. For CUDA_ARCHS=90 this is exactly
 # patches/build-sm90-only.patch (the build that was measured).

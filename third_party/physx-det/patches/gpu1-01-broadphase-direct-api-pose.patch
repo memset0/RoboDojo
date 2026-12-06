@@ -1,0 +1,16 @@
+diff --git a/physx/source/gpusimulationcontroller/src/CUDA/updateBodiesAndShapes.cu b/physx/source/gpusimulationcontroller/src/CUDA/updateBodiesAndShapes.cu
+index cdb214b..ba33f41 100644
+--- a/physx/source/gpusimulationcontroller/src/CUDA/updateBodiesAndShapes.cu
++++ b/physx/source/gpusimulationcontroller/src/CUDA/updateBodiesAndShapes.cu
+@@ -1169,7 +1169,10 @@ extern "C" __global__ void setRigidDynamicGlobalPose(
+ 				//update broad phase bound, transform cache
+ 				updateCacheAndBound(absPos, shapeSim, shapeIndex, gTransformCache, bounds, gConvexShapes, true);
+ 
+-				updated[shapeIndex] = 1;
++				// [gpu1] Broad-phase fix: as in updateTransformCacheAndBoundArrayLaunch, flag only shapes that are in the
++				// broadphase. Flagging a disabled collider (no AABB manager handle) corrupted GPU-SAP slot 0.
++				if (shapeSim.mShapeFlags & PxU32(PxShapeFlag::eSIMULATION_SHAPE | PxShapeFlag::eTRIGGER_SHAPE))
++					updated[shapeIndex] = 1;
+ 			}
+ 			pos--;
+ 		}

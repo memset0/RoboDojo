@@ -1,0 +1,16 @@
+diff --git a/physx/source/gpusimulationcontroller/src/PxgSimulationCore.cpp b/physx/source/gpusimulationcontroller/src/PxgSimulationCore.cpp
+--- a/physx/source/gpusimulationcontroller/src/PxgSimulationCore.cpp
++++ b/physx/source/gpusimulationcontroller/src/PxgSimulationCore.cpp
+@@ -2259,6 +2259,12 @@
+ 		//reset the changes in case they were made through cpu api and were already copied over
+ 		PxgBoundsArray& directGPUBoundsArray = static_cast<PxgBoundsArray&>(boundArray);
+ 		directGPUBoundsArray.resetChanges();
++
++		// [gpu1] Keep the host transform cache current under the direct GPU API as well. Pairs that the GPU
++		// narrowphase cannot handle (e.g. contact modification, which omni.physx uses for PhysxSurfaceVelocityAPI
++		// conveyor belts) run in the CPU fallback narrowphase, which reads this cache. Without this copy it holds
++		// creation-time poses, the fallback finds no contacts and objects fall through such surfaces.
++		mCudaContext->memcpyDtoHAsync(cachedTransform->begin(), mGpuContext->mGpuNpCore->getTransformCache().getDevicePtr(), sizeof(PxsCachedTransform)*cachedCapacity, mStream);
+ 	}
+ 
+ 	// AD: I'm not sure about that one. It will bring back the list of changed AABB manager handles to CPU, which will then be appended

@@ -1,0 +1,109 @@
+diff --git a/omni/extensions/runtime/source/omni.physx/plugins/PhysXUpdate.cpp b/omni/extensions/runtime/source/omni.physx/plugins/PhysXUpdate.cpp
+index bf05227..79670e0 100644
+--- a/omni/extensions/runtime/source/omni.physx/plugins/PhysXUpdate.cpp
++++ b/omni/extensions/runtime/source/omni.physx/plugins/PhysXUpdate.cpp
+@@ -488,6 +488,11 @@ static void physxFetchResultsInternal(const pxr::SdfPath& scenePath)
+             {
+                 sc->getInternalScene()->updateSimulationOutputs(updateToUsd, updateVelocitiesToUsd, outputVelocitiesLocalSpace, updateParticlesToUsd, updateResidualsToUsd);
+             }
++            else if (updateParticlesToUsd)
++            {
++                // [gpu1] particles were downloaded by InternalPbdParticleSystem::fetchParticles
++                sc->getInternalScene()->updateParticleSimulationOutputs();
++            }
+         }
+     }
+ 
+@@ -640,6 +645,11 @@ void physXUpdate(float currentTime, float elapsedSecs, bool enableUpdate)
+                     {
+                         sc->getInternalScene()->updateSimulationOutputs(updateToUsd, updateVelocitiesToUsd, outputVelocitiesLocalSpace, updateParticlesToUsd, updateResidualsToUsd);
+                     }
++                    else if (updateParticlesToUsd)
++                    {
++                        // [gpu1] particles were downloaded by InternalPbdParticleSystem::fetchParticles
++                        sc->getInternalScene()->updateParticleSimulationOutputs();
++                    }
+                 }
+             }
+         }
+diff --git a/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalParticle.cpp b/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalParticle.cpp
+index 93e4223..c446fc0 100644
+--- a/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalParticle.cpp
++++ b/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalParticle.cpp
+@@ -754,7 +754,16 @@ void InternalPbdParticleSystem::uploadParticles(CUstream stream)
+ 
+ void InternalPbdParticleSystem::fetchParticles(CUstream stream)
+ {
+-    if (!mParticleDataAvailable || !mEnabled || mPhysXScene->isReadbackSuppressed())
++    if (!mParticleDataAvailable || !mEnabled)
++        return;
++
++    carb::settings::ISettings* settings = OmniPhysX::getInstance().getISettings();
++    bool updateParticlesToUsd = settings->getAsBool(kSettingUpdateParticlesToUsd); // force read to save simulation state
++    // [gpu1] Under suppressed readback (GPU pipeline / direct GPU API) particle sets are still downloaded when
++    // /physics/updateParticlesToUsd is set: there is no other way to read particles from USD, and the flag is an
++    // explicit request for it. Nothing else (rigid transforms, cloth, velocities) is read back in that mode.
++    const bool readbackSuppressed = mPhysXScene->isReadbackSuppressed();
++    if (readbackSuppressed && !updateParticlesToUsd)
+         return;
+ 
+     uint32_t postFlags = particles::getPostprocessStages(mPath);
+@@ -762,11 +771,9 @@ void InternalPbdParticleSystem::fetchParticles(CUstream stream)
+     bool hasSmoothing = postFlags & ParticlePostFlag::eSmoothing;
+     bool hasAnisotropy = postFlags & ParticlePostFlag::eAnisotropy;
+ 
+-    carb::settings::ISettings* settings = OmniPhysX::getInstance().getISettings();
+-    bool debugVizOn = settings->getAsInt(kSettingDisplayParticles) > 0; // needs everything in USD
+-    bool updateParticlesToUsd = settings->getAsBool(kSettingUpdateParticlesToUsd); // force read to save simulation state
+-    bool updateVelocities = settings->getAsBool(kSettingUpdateVelocitiesToUsd);
+-    bool updateToUsd = settings->getAsBool(kSettingUpdateToUsd);
++    bool debugVizOn = !readbackSuppressed && settings->getAsInt(kSettingDisplayParticles) > 0; // needs everything in USD
++    bool updateVelocities = !readbackSuppressed && settings->getAsBool(kSettingUpdateVelocitiesToUsd);
++    bool updateToUsd = !readbackSuppressed && settings->getAsBool(kSettingUpdateToUsd);
+ 
+     for (int i = 0; i < mParticleSets.size(); ++i)
+     {
+diff --git a/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalScene.cpp b/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalScene.cpp
+index 27e1e70..3d7b3fa 100644
+--- a/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalScene.cpp
++++ b/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalScene.cpp
+@@ -2676,6 +2676,27 @@ void InternalScene::updateSimulationOutputs(bool updateToUsd,
+     }
+ }
+ 
++// [gpu1] Particle outputs only, for scenes whose readback is suppressed (see InternalPbdParticleSystem::fetchParticles).
++void InternalScene::updateParticleSimulationOutputs()
++{
++    OmniPhysX& omniPhysX = OmniPhysX::getInstance();
++    ScopedNoticeBlock scopedNoticeBlock;
++
++    if (omniPhysX.getSimulationLayer())
++    {
++        UsdStageWeakPtr stage = omniPhysX.getStage();
++        UsdEditContext editContext(stage, UsdEditTarget(omniPhysX.getSimulationLayer()));
++        PXR_NS::SdfChangeBlock changeBlock;
++        updateParticleTransforms(false, false, true);
++    }
++    else
++    {
++        PXR_NS::SdfChangeBlock changeBlock;
++        updateParticleTransforms(false, false, true);
++    }
++    flushUsdToFabric(omniPhysX.getStage(), false);
++}
++
+ void InternalScene::addMimicJoint(InternalMimicJoint& mimicJoint)
+ {
+     CARB_ASSERT(mMimicJointSet.find(&mimicJoint) == mMimicJointSet.end());
+diff --git a/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalScene.h b/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalScene.h
+index caf45fe..e853240 100644
+--- a/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalScene.h
++++ b/omni/extensions/runtime/source/omni.physx/plugins/internal/InternalScene.h
+@@ -422,6 +422,7 @@ public:
+     void updateCctTransforms(bool updateToUSD);
+     void updateVehicleTransforms(bool updateToUSD);
+     void updateParticleTransforms(bool updateToUSD, bool updateVelocitiesToUsd, bool updateParticlesToUsd);
++    void updateParticleSimulationOutputs(); // [gpu1] particles only, suppressed readback
+     void updateDeformableTransforms(bool updateToUSD, bool updateVelocitiesToUsd);
+ 
+     // DEPRECATED attachement
