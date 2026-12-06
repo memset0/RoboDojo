@@ -479,13 +479,9 @@ class SceneManager:
                     f"Skipping object creation at '{prim_path}'."
                 )
                 return None
-        if self.device.type.startswith("cuda"):
-            if obj_type in ["fluid"]:
-                print(
-                    f"Warning: {obj_type.capitalize()} objects are disabled when using CUDA device. "
-                    f"Skipping object creation at '{prim_path}'."
-                )
-                return None
+        # Fluid objects are created on CUDA too.  PBD particles always simulate on the GPU; under the
+        # CUDA pipeline (suppressed readback) the particle data reaches USD only with an omni.physx that
+        # fetches particles when /physics/updateParticlesToUsd is set (FluidObject sets it).
 
         usd_path = None
         # Handle primitive shapes
