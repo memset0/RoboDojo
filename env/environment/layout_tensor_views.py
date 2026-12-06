@@ -141,4 +141,3 @@ class LayoutTensorViews:
         if name.startswith("create_") or name == "step":
             raise AttributeError(f"unsupported scene-local operation {name}")
         return getattr(self.base, name)
-
