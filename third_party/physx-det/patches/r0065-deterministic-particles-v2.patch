@@ -1,0 +1,593 @@
+diff --git a/physx/source/gpucommon/include/PxgKernelNames.h b/physx/source/gpucommon/include/PxgKernelNames.h
+index 9650943..727ea3c 100644
+--- a/physx/source/gpucommon/include/PxgKernelNames.h
++++ b/physx/source/gpucommon/include/PxgKernelNames.h
+@@ -329,6 +329,12 @@ KERNEL_DEF(PS_SOLVE_PC_RIGID_TGS, "ps_solvePCOutputRigidDeltaVTGSLaunch")
+ KERNEL_DEF(PS_SOLVE_RIGID_ATTACHMENTS_TGS, "ps_solveRigidAttachmentsTGSLaunch")
+ KERNEL_DEF(PS_FINALIZE_PARTICLES, "ps_finalizeParticlesLaunch")
+ KERNEL_DEF(PS_UPDATE_MATERIALS, "ps_updateMaterials")
++// [R0065] deterministic order of particle-rigid contacts (see PxgParticleSystemCore::sortContacts)
++KERNEL_DEF(PS_DET_SORT_CONTACT_SEGMENTS, "ps_detSortContactSegmentsLaunch")
++KERNEL_DEF(PS_DET_PREPARE_RIGID_RESORT, "ps_detPrepareRigidResortLaunch")
++KERNEL_DEF(PS_DET_SORT_ONEWAY_CONTACTS, "ps_detSortOneWayContactsLaunch")
++// [R0065] order-independent particle deltas of rigid attachments (see PxgParticleSystemCore::solveRigidAttachments)
++KERNEL_DEF(PS_DET_APPLY_ATTACHMENT_DELTAS, "ps_detApplyAttachmentDeltasLaunch")
+ 
+ //////////////////////////////////////////////////////////
+ //fem shared kernel names
+diff --git a/physx/source/gpusimulationcontroller/include/PxgParticleSystem.h b/physx/source/gpusimulationcontroller/include/PxgParticleSystem.h
+index 84534dd..916f9d9 100644
+--- a/physx/source/gpusimulationcontroller/include/PxgParticleSystem.h
++++ b/physx/source/gpusimulationcontroller/include/PxgParticleSystem.h
+@@ -402,6 +402,16 @@ namespace physx
+ #pragma warning( disable : 4324 ) // Padding was added at the end of a structure because of a __declspec(align) value.
+ #endif
+ 
++	// [R0065] Layout of PxgParticleSystem::mDetAccum: R0065_DET_ACCUM_STRIDE PxI64 per particle. Sums that stock
++	// PhysX forms with float atomicAdd are kept here in fixed point instead: integer addition is associative, so the
++	// sum no longer depends on the order in which GPU threads arrive.
++#define R0065_DET_ACCUM_STRIDE			16
++#define R0065_DET_AERO_NORMAL			0	// 3 values: ps_solveAerodynamics1Launch triangle normals (sorted index)
++#define R0065_DET_AERO_COUNT			3	// 1 value:  number of aerodynamic impulses (sorted index)
++#define R0065_DET_AERO_DELTA			4	// 3 values: aerodynamic impulses (sorted index)
++#define R0065_DET_INFLATABLE_NORMAL		8	// 3 values: ps_calculateInflatableVolume normals (unsorted index)
++#define R0065_DET_ATTACHMENT_DELTA		12	// 3 values: ps_solveRigidAttachments(TGS)Launch particle deltas (sorted index)
++
+ 	PX_ALIGN_PREFIX(16)
+ 	class PxgParticleSystem : public PxGpuParticleSystem
+ 	{
+@@ -485,6 +495,8 @@ namespace physx
+ 
+ 		PxU16*						mPhaseGroupToMaterialHandle;
+ 
++		PxI64*						mDetAccum;	// [R0065] fixed-point accumulators, see R0065_DET_ACCUM_STRIDE
++
+ 	}PX_ALIGN_SUFFIX(16);
+ 
+ #if PX_VC 
+@@ -534,6 +546,7 @@ namespace physx
+ 		PxgTypedCudaBuffer<PxU32>			particleOneWayContactCount;
+ 
+ 		PxgTypedCudaBuffer<PxU32>			reverseLookup;
++		PxgTypedCudaBuffer<PxI64>			detAccum;	// [R0065] PxgParticleSystem::mDetAccum
+ 
+ 		PxgTypedCudaBuffer<PxU16>			phase_group_to_material_handle;
+ 		PxgTypedCudaBuffer<PxgPBDParticleMaterialDerived> derivedPBDMaterialProperties;
+diff --git a/physx/source/gpusimulationcontroller/src/CUDA/particlesystem.cu b/physx/source/gpusimulationcontroller/src/CUDA/particlesystem.cu
+index 2b8fa5e..bde2241 100644
+--- a/physx/source/gpusimulationcontroller/src/CUDA/particlesystem.cu
++++ b/physx/source/gpusimulationcontroller/src/CUDA/particlesystem.cu
+@@ -74,6 +74,31 @@ using namespace physx;
+ 
+ #define kGlobalRelax  0.125f
+ 
++// [R0065] Order-independent accumulation. Stock PhysX forms some per-particle sums with float atomicAdd, whose result
++// depends on the order in which threads arrive. Here each contribution is rounded to fixed point and added as a 64-bit
++// integer (associative), and the sum is converted back to float once. A single contribution whose magnitude is at least
++// 2^-9 (normals) or 2^-17 (deltas) converts back exactly, so a sum with one term equals the stock value.
++#define R0065_FIX_SCALE_NORMAL	4294967296.0f		// 2^32: resolution 2.3e-10, range +-2.1e9
++#define R0065_FIX_SCALE_DELTA	1099511627776.0f	// 2^40: resolution 9.1e-13, range +-8.4e6
++
++static __device__ inline void r0065FixedAdd3(PxI64* PX_RESTRICT acc, const PxVec3& v, const float scale)
++{
++	atomicAdd(reinterpret_cast<unsigned long long*>(acc + 0), static_cast<unsigned long long>(__float2ll_rn(v.x * scale)));
++	atomicAdd(reinterpret_cast<unsigned long long*>(acc + 1), static_cast<unsigned long long>(__float2ll_rn(v.y * scale)));
++	atomicAdd(reinterpret_cast<unsigned long long*>(acc + 2), static_cast<unsigned long long>(__float2ll_rn(v.z * scale)));
++}
++
++static __device__ inline PxVec3 r0065FixedLoad3(const PxI64* PX_RESTRICT acc, const float scale)
++{
++	const double inv = 1.0 / double(scale);
++	return PxVec3(float(double(acc[0]) * inv), float(double(acc[1]) * inv), float(double(acc[2]) * inv));
++}
++
++static __device__ inline void r0065FixedClear3(PxI64* PX_RESTRICT acc)
++{
++	acc[0] = 0; acc[1] = 0; acc[2] = 0;
++}
++
+ extern "C" __host__ void initParticleSystemKernels0() {}
+ 
+ __device__ inline PxReal InvSqrt(PxReal x)
+@@ -4473,10 +4498,8 @@ extern "C" __global__ void ps_solveAerodynamics1Launch(
+ 		const PxU16* const PX_RESTRICT phaseToMat = particleSystem.mPhaseGroupToMaterialHandle;
+ 
+ 		float4* PX_RESTRICT sortedVel = shParticleSystem.mSortedVelocities;
+-		float4* PX_RESTRICT normals = shParticleSystem.mNormalArray;
+-
+-		//mDelta should be set to zero in ps_solveVelocityLaunch
+-		float4* PX_RESTRICT delta = shParticleSystem.mDelta;
++		// [R0065] normals and impulses are summed in fixed point (stock: float AtomicAdd into mNormalArray and mDelta)
++		PxI64* PX_RESTRICT detAccum = shParticleSystem.mDetAccum;
+ 
+ 		const PxgParticleSystemData& data = shParticleSystem.mData;
+ 
+@@ -4525,7 +4548,7 @@ extern "C" __global__ void ps_solveAerodynamics1Launch(
+ 				const PxVec3 e2 = p3 - p1;
+ 				PxVec3 n = e2.cross(e1).getNormalized();
+ 
+-				AtomicAdd(normals, a, n);
++				r0065FixedAdd3(detAccum + PxU64(a) * R0065_DET_ACCUM_STRIDE + R0065_DET_AERO_NORMAL, n, R0065_FIX_SCALE_NORMAL);
+ 
+ 				if (calculateDelta)
+ 				{
+@@ -4551,7 +4574,8 @@ extern "C" __global__ void ps_solveAerodynamics1Launch(
+ 					// final aerodynamic impulse
+ 					PxVec3 j = (drag + liftDir * liftCoefficient);
+ 
+-					AtomicAdd(delta, a, j, 1);
++					r0065FixedAdd3(detAccum + PxU64(a) * R0065_DET_ACCUM_STRIDE + R0065_DET_AERO_DELTA, j, R0065_FIX_SCALE_DELTA);
++					atomicAdd(reinterpret_cast<unsigned long long*>(detAccum + PxU64(a) * R0065_DET_ACCUM_STRIDE + R0065_DET_AERO_COUNT), 1ull);
+ 				}
+ 			}
+ 		}
+@@ -4621,7 +4645,12 @@ extern "C" __global__ void ps_solveAerodynamics2Launch(
+ 
+ 			const bool calculateDelta = (mat.drag != 0.f || mat.lift != 0.f) && (p14.w != 0.f);
+ 
+-			float4 delta = deltas[index];
++			// [R0065] the fixed-point sums of ps_solveAerodynamics1Launch, cleared after reading
++			PxI64* PX_RESTRICT accIndex = shParticleSystem.mDetAccum + PxU64(index) * R0065_DET_ACCUM_STRIDE;
++			const PxVec3 sumDelta = r0065FixedLoad3(accIndex + R0065_DET_AERO_DELTA, R0065_FIX_SCALE_DELTA);
++			const float4 delta = make_float4(sumDelta.x, sumDelta.y, sumDelta.z, float(accIndex[R0065_DET_AERO_COUNT]));
++			r0065FixedClear3(accIndex + R0065_DET_AERO_DELTA);
++			accIndex[R0065_DET_AERO_COUNT] = 0;
+ 
+ 			if (calculateDelta && delta.w > 0)
+ 			{
+@@ -4635,7 +4664,11 @@ extern "C" __global__ void ps_solveAerodynamics2Launch(
+ 
+ 			deltas[index] = make_float4(0.f, 0.f, 0.f, 0.f);
+ 
+-			const PxVec3 n = PxLoad3(fetch(&normals[unsortedIndex]));
++			// [R0065] stock reads mNormalArray at the unsorted index after ps_solveAerodynamics1Launch added into it at sorted
++			// indices; the same data flow, with this step's additions taken from the fixed-point sums
++			PxI64* PX_RESTRICT accUnsorted = shParticleSystem.mDetAccum + PxU64(unsortedIndex) * R0065_DET_ACCUM_STRIDE + R0065_DET_AERO_NORMAL;
++			const PxVec3 n = PxLoad3(fetch(&normals[unsortedIndex])) + r0065FixedLoad3(accUnsorted, R0065_FIX_SCALE_NORMAL);
++			r0065FixedClear3(accUnsorted);
+ 
+ 			PxVec3 unitn = -SafeNormalize(n, PxVec3(0.f, 1.f, 0.f));
+ 
+@@ -4896,6 +4929,7 @@ extern "C" __global__ void ps_calculateInflatableVolume(PxgParticleSystem * part
+ 			endIndex = vertStartIndex + inflatable.numVertices; i < endIndex; i += blockDim.x)
+ 		{
+ 			normals[i] = make_float4(0.f);
++			r0065FixedClear3(shParticleSystem.mDetAccum + PxU64(i) * R0065_DET_ACCUM_STRIDE + R0065_DET_INFLATABLE_NORMAL);	// [R0065]
+ 		}
+ 
+ 		__syncthreads(); //Writes visible
+@@ -4974,9 +5008,10 @@ extern "C" __global__ void ps_calculateInflatableVolume(PxgParticleSystem * part
+ 
+ 					nor.normalize();
+ 
+-					AtomicAdd(normals, unsortedA, nor);
+-					AtomicAdd(normals, unsortedB, nor);
+-					AtomicAdd(normals, unsortedC, nor);
++					// [R0065] fixed point (stock: float AtomicAdd into mNormalArray)
++					r0065FixedAdd3(shParticleSystem.mDetAccum + PxU64(unsortedA) * R0065_DET_ACCUM_STRIDE + R0065_DET_INFLATABLE_NORMAL, nor, R0065_FIX_SCALE_NORMAL);
++					r0065FixedAdd3(shParticleSystem.mDetAccum + PxU64(unsortedB) * R0065_DET_ACCUM_STRIDE + R0065_DET_INFLATABLE_NORMAL, nor, R0065_FIX_SCALE_NORMAL);
++					r0065FixedAdd3(shParticleSystem.mDetAccum + PxU64(unsortedC) * R0065_DET_ACCUM_STRIDE + R0065_DET_INFLATABLE_NORMAL, nor, R0065_FIX_SCALE_NORMAL);
+ 				}
+ 
+ 				// the sum of all signed tetrahedra volumes in this block
+@@ -4988,6 +5023,14 @@ extern "C" __global__ void ps_calculateInflatableVolume(PxgParticleSystem * part
+ 			__syncthreads();
+ 		}
+ 
++		// [R0065] write the fixed-point normal sums of this inflatable's vertices back to mNormalArray
++		for (int i = threadIdx.x + vertStartIndex,
++			endIndex = vertStartIndex + inflatable.numVertices; i < endIndex; i += blockDim.x)
++		{
++			const PxVec3 nsum = r0065FixedLoad3(shParticleSystem.mDetAccum + PxU64(i) * R0065_DET_ACCUM_STRIDE + R0065_DET_INFLATABLE_NORMAL, R0065_FIX_SCALE_NORMAL);
++			normals[i] = make_float4(nsum.x, nsum.y, nsum.z, 0.f);
++		}
++
+ 		if (!threadIdx.x)
+ 		{
+ 			const PxReal constraintScale = 1.f / inflatable.numVertices;
+@@ -5564,6 +5607,29 @@ extern "C" __global__ void ps_rigidAttachmentPrepareLaunch(
+ 
+ }
+ 
++// [R0065] adds the fixed-point particle deltas of ps_solveRigidAttachments(TGS)Launch to mAccumDeltaP and clears them;
++// one thread per particle (sorted index), so the order of the attachments no longer matters
++extern "C" __global__ void ps_detApplyAttachmentDeltasLaunch(
++	PxgParticleSystem* PX_RESTRICT particleSystems,
++	const PxU32* PX_RESTRICT activeParticleSystems)
++{
++	PxgParticleSystem& particleSystem = particleSystems[activeParticleSystems[blockIdx.y]];
++	const PxU32 numParticles = particleSystem.mCommonData.mNumParticles;
++	float4* PX_RESTRICT accumDeltaP = particleSystem.mAccumDeltaP;
++	PxI64* PX_RESTRICT detAccum = particleSystem.mDetAccum;
++	for (PxU32 p = blockIdx.x * blockDim.x + threadIdx.x; p < numParticles; p += gridDim.x * blockDim.x)
++	{
++		PxI64* PX_RESTRICT acc = detAccum + PxU64(p) * R0065_DET_ACCUM_STRIDE + R0065_DET_ATTACHMENT_DELTA;
++		if (acc[0] != 0 || acc[1] != 0 || acc[2] != 0)
++		{
++			const PxVec3 d = r0065FixedLoad3(acc, R0065_FIX_SCALE_DELTA);
++			const float4 v = accumDeltaP[p];
++			accumDeltaP[p] = make_float4(v.x + d.x, v.y + d.y, v.z + d.z, v.w);
++			r0065FixedClear3(acc);
++		}
++	}
++}
++
+ extern "C" __global__ void ps_solveRigidAttachmentsLaunch(
+ 	PxgParticleSystem * particleSystems,
+ 	PxgParticleRigidConstraint * attachments,
+@@ -5601,7 +5667,7 @@ extern "C" __global__ void ps_solveRigidAttachmentsLaunch(
+ 		float4* sortedVel = reinterpret_cast<float4*>(particleSystem.mSortedVelocities);
+ 
+ 		//Output for the particle system - just do atomics on this for now...
+-		float4* PX_RESTRICT accumDeltaP = reinterpret_cast<float4*>(particleSystem.mAccumDeltaP);
++		PxI64* PX_RESTRICT detAccum = particleSystem.mDetAccum;	// [R0065] see ps_detApplyAttachmentDeltasLaunch
+ 
+ 		float4 vel = sortedVel[particleId];
+ 		float4 pos_invmass = sortedPos[particleId];
+@@ -5637,7 +5703,7 @@ extern "C" __global__ void ps_solveRigidAttachmentsLaunch(
+ 		{
+ 			const PxVec3 deltaParticle = (-deltaImpulse) * invMass1 * dt;
+ 
+-			AtomicAdd(accumDeltaP, particleId, deltaParticle, 0.f);
++			r0065FixedAdd3(detAccum + PxU64(particleId) * R0065_DET_ACCUM_STRIDE + R0065_DET_ATTACHMENT_DELTA, deltaParticle, R0065_FIX_SCALE_DELTA);	// [R0065] stock: float AtomicAdd into mAccumDeltaP
+ 
+ 			deltaVel[workIndex] = make_float4(deltaLinVel.x, deltaLinVel.y, deltaLinVel.z, 1.f);
+ 			deltaVel[workIndex + numAttachments] = make_float4(deltaAngVel.x, deltaAngVel.y, deltaAngVel.z, 0.f);
+@@ -5682,7 +5748,7 @@ extern "C" __global__ void ps_solveRigidAttachmentsTGSLaunch(
+ 		float4* sortedDeltaPInvMassW = reinterpret_cast<float4*>(particleSystem.mSortedDeltaP);
+ 
+ 		//Output for the particle system - just do atomics on this for now...
+-		float4* PX_RESTRICT accumDeltaP = reinterpret_cast<float4*>(particleSystem.mAccumDeltaP);
++		PxI64* PX_RESTRICT detAccum = particleSystem.mDetAccum;	// [R0065] see ps_detApplyAttachmentDeltasLaunch
+ 
+ 		float4 deltaP_invMassW = sortedDeltaPInvMassW[particleId];
+ 		const PxReal invMass1 = deltaP_invMassW.w;
+@@ -5720,7 +5786,7 @@ extern "C" __global__ void ps_solveRigidAttachmentsTGSLaunch(
+ 		{
+ 			const PxVec3 deltaParticle = (-deltaImpulse)*invMass1;
+ 
+-			AtomicAdd(accumDeltaP, particleId, deltaParticle, 0.f);
++			r0065FixedAdd3(detAccum + PxU64(particleId) * R0065_DET_ACCUM_STRIDE + R0065_DET_ATTACHMENT_DELTA, deltaParticle, R0065_FIX_SCALE_DELTA);	// [R0065] stock: float AtomicAdd into mAccumDeltaP
+ 
+ 			deltaVel[workIndex] = make_float4(deltaLinVel.x, deltaLinVel.y, deltaLinVel.z, 1.f);
+ 			deltaVel[workIndex + numAttachments] = make_float4(deltaAngVel.x, deltaAngVel.y, deltaAngVel.z, 0.f);
+@@ -5863,4 +5929,148 @@ extern "C" __global__ void applyParticleBufferDataDEPRECATED(const PxgParticleSy
+ 		if (flags & PxParticleBufferFlag::eUPDATE_VELOCITY)
+ 			unsortedVels[ind] = velocities[globalThreadIndex];
+ 	}
+-}
+\ No newline at end of file
++}
++
++
++//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
++// [R0065] Deterministic order of particle-rigid contacts.
++//
++// Contact generation (gpunarrowphase: cudaParticleSystem.cu, particleSystemMeshMidphase.cu,
++// particleSystemHFMidPhaseCG.cu) takes output slots with atomicAdd, so the order of the contact list changes from run
++// to run. PxgParticleSystemCore::sortContacts sorts that list stably by the particle id alone and by the rigid node
++// index alone, which keeps the arrival order among equal keys. The per-particle contact loops and the per-rigid
++// delta-velocity reduction (accumulateDeltaVRigidFirst/SecondLaunch) then add floats in an order that varies, and two-way
++// coupling feeds the difference back into the rigid bodies. The same holds for the per-particle one-way (static)
++// contact slots. The kernels below put every group of equal keys into a fixed order that depends only on the contact
++// data, so the same inputs always give the same sums.
++
++static __device__ PX_FORCE_INLINE int detCompareBits(const float a, const float b)
++{
++	const PxU32 ua = __float_as_uint(a);
++	const PxU32 ub = __float_as_uint(b);
++	return ua < ub ? -1 : (ua > ub ? 1 : 0);
++}
++
++static __device__ PX_FORCE_INLINE int detCompareNormalPen(const float4& a, const float4& b)
++{
++	int c = detCompareBits(a.x, b.x);
++	if (c == 0) c = detCompareBits(a.y, b.y);
++	if (c == 0) c = detCompareBits(a.z, b.z);
++	if (c == 0) c = detCompareBits(a.w, b.w);
++	return c;
++}
++
++// Order of contacts of one particle: rigid node index, then the bits of normal and separation. Two contacts compare
++// equal only if they are identical in every field the solver reads, so their relative order cannot change a result.
++static __device__ PX_FORCE_INLINE bool detPrimitiveContactLess(const PxgParticlePrimitiveContact& a, const PxgParticlePrimitiveContact& b)
++{
++	if (a.rigidId != b.rigidId)
++		return a.rigidId < b.rigidId;
++	return detCompareNormalPen(make_float4(a.normal_pen.x, a.normal_pen.y, a.normal_pen.z, a.normal_pen.w),
++		make_float4(b.normal_pen.x, b.normal_pen.y, b.normal_pen.z, b.normal_pen.w)) < 0;
++}
++
++// remapByParticle: contact indices sorted by particle id (radix sort output; equal ids in arrival order).
++// One thread per run of equal particle ids insertion-sorts that run. Runs are short (one entry per shape or triangle
++// near the particle). Reads of neighbouring runs while another thread permutes them are safe: a run is only ever
++// permuted within itself, so every value read there belongs to that run and has its particle id.
++extern "C" __global__ void ps_detSortContactSegmentsLaunch(
++	const PxgParticlePrimitiveContact* PX_RESTRICT	contacts,
++	PxU32*											remapByParticle,
++	const PxU32* PX_RESTRICT						numContacts)
++{
++	const PxU32 n = *numContacts;
++	for (PxU32 i = threadIdx.x + blockIdx.x * blockDim.x; i < n; i += blockDim.x * gridDim.x)
++	{
++		const PxU64 key = contacts[remapByParticle[i]].particleId;
++		if (i > 0 && contacts[remapByParticle[i - 1]].particleId == key)
++			continue;	// not the start of a run
++
++		PxU32 end = i + 1;
++		while (end < n && contacts[remapByParticle[end]].particleId == key)
++			++end;
++
++		for (PxU32 j = i + 1; j < end; ++j)
++		{
++			const PxU32 r = remapByParticle[j];
++			const PxgParticlePrimitiveContact c = contacts[r];
++			PxU32 k = j;
++			while (k > i && detPrimitiveContactLess(c, contacts[remapByParticle[k - 1]]))
++			{
++				remapByParticle[k] = remapByParticle[k - 1];
++				--k;
++			}
++			remapByParticle[k] = r;
++		}
++	}
++}
++
++// Seeds a second stable sort by rigid node index with the canonical by-particle order: values are the contact indices
++// in that order, keys the low 32 bits of each contact's rigid node index. After the 64-bit sort the contacts of one
++// rigid are ordered by (particle id, rigid node index, normal/separation bits).
++extern "C" __global__ void ps_detPrepareRigidResortLaunch(
++	const PxU64* PX_RESTRICT	contactByRigid,		//PxNodeIndex of each contact, in generation order
++	const PxU32* PX_RESTRICT	remapByParticle,	//canonical by-particle order
++	PxU32* PX_RESTRICT			tempContactByRigid,	//output: sort keys
++	PxU32* PX_RESTRICT			remapByRigid,		//output: sort values
++	const PxU32* PX_RESTRICT	numContacts)
++{
++	const PxU32 n = *numContacts;
++	for (PxU32 i = threadIdx.x + blockIdx.x * blockDim.x; i < n; i += blockDim.x * gridDim.x)
++	{
++		const PxU32 r = remapByParticle[i];
++		remapByRigid[i] = r;
++		tempContactByRigid[i] = PxU32(contactByRigid[r] & 0xffffffffull);
++	}
++}
++
++// One-way (static) contacts live in up to MaxStaticContactsPerParticle slots per particle; the slot order comes from
++// atomicAdd on the particle's counter. Sort the used slots by (normal/separation bits, node index). Runs after contact
++// generation and before any solver pass, while the slot forces are still zero (cleared in ps_preIntegrateLaunch).
++// More than MaxStaticContactsPerParticle contacts still overflow nondeterministically (which ones are kept).
++extern "C" __global__ __launch_bounds__(256, 1) void ps_detSortOneWayContactsLaunch(
++	PxgParticleSystem* PX_RESTRICT	particleSystems,
++	const PxU32* PX_RESTRICT		activeParticleSystems)
++{
++	const PxU32 particleSystemId = activeParticleSystems[blockIdx.y];
++	PxgParticleSystem& particleSystem = particleSystems[particleSystemId];
++
++	const PxU32 numParticles = particleSystem.mCommonData.mNumParticles;
++	const PxU32 p = threadIdx.x + blockIdx.x * blockDim.x;
++	if (p >= numParticles)
++		return;
++
++	const PxU32 count = PxMin(PxgParticleContactInfo::MaxStaticContactsPerParticle, particleSystem.mOneWayContactCount[p]);
++	if (count < 2)
++		return;
++
++	PxgParticleContactInfo* PX_RESTRICT infos = particleSystem.mOneWayContactInfos;
++	PxU64* PX_RESTRICT nodes = reinterpret_cast<PxU64*>(particleSystem.mOneWayNodeIndex);
++
++	float4 normalPen[PxgParticleContactInfo::MaxStaticContactsPerParticle];
++	PxU64 node[PxgParticleContactInfo::MaxStaticContactsPerParticle];
++
++	for (PxU32 s = 0; s < count; ++s)
++	{
++		const float4 np = infos[p + s * numParticles].mNormal_PenW;
++		const PxU64 nd = nodes[p + s * numParticles];
++		PxU32 k = s;
++		while (k > 0)
++		{
++			const int c = detCompareNormalPen(np, normalPen[k - 1]);
++			if (c > 0 || (c == 0 && nd >= node[k - 1]))
++				break;
++			normalPen[k] = normalPen[k - 1];
++			node[k] = node[k - 1];
++			--k;
++		}
++		normalPen[k] = np;
++		node[k] = nd;
++	}
++
++	for (PxU32 s = 0; s < count; ++s)
++	{
++		infos[p + s * numParticles].mNormal_PenW = normalPen[s];
++		nodes[p + s * numParticles] = node[s];
++	}
++}
+diff --git a/physx/source/gpusimulationcontroller/src/PxgPBDParticleSystemCore.cpp b/physx/source/gpusimulationcontroller/src/PxgPBDParticleSystemCore.cpp
+index 2983fe9..1e63342 100644
+--- a/physx/source/gpusimulationcontroller/src/PxgPBDParticleSystemCore.cpp
++++ b/physx/source/gpusimulationcontroller/src/PxgPBDParticleSystemCore.cpp
+@@ -1856,6 +1856,10 @@ namespace physx
+ 
+ 		buffer->reverseLookup.allocate(sizeof(PxU32) * maxParticles, PX_FL);
+ 
++		// [R0065] fixed-point accumulators; the kernels that read them clear them again after use
++		buffer->detAccum.allocate(sizeof(PxI64) * R0065_DET_ACCUM_STRIDE * maxParticles, PX_FL);
++		mCudaContext->memsetD32Async(buffer->detAccum.getDevicePtr(), 0, maxParticles * R0065_DET_ACCUM_STRIDE * 2, stream);
++
+ 		buffer->collision_headers.allocate(maxParticles * sizeof(PxgParticleCollisionHeader), PX_FL);
+ 		buffer->collision_counts.allocate(maxParticles * sizeof(PxU32), PX_FL);
+ 		buffer->collision_index.allocate(maxParticles * maxNeighborhood * sizeof(PxU32), PX_FL);
+@@ -1890,6 +1894,7 @@ namespace physx
+ 		particleSystem.mOneWayContactCount = buffer->particleOneWayContactCount.getTypedPtr();
+ 
+ 		particleSystem.mUnsortedToSortedMapping = buffer->reverseLookup.getTypedPtr();
++		particleSystem.mDetAccum = buffer->detAccum.getTypedPtr();
+ 
+ 		particleSystem.mCollisionHeaders = buffer->collision_headers.getTypedPtr();
+ 		particleSystem.mParticleSelfCollisionCount = buffer->collision_counts.getTypedPtr();
+diff --git a/physx/source/gpusimulationcontroller/src/PxgParticleSystemCore.cpp b/physx/source/gpusimulationcontroller/src/PxgParticleSystemCore.cpp
+index d46a58f..2cb6a9c 100644
+--- a/physx/source/gpusimulationcontroller/src/PxgParticleSystemCore.cpp
++++ b/physx/source/gpusimulationcontroller/src/PxgParticleSystemCore.cpp
+@@ -1277,6 +1277,125 @@ namespace physx
+ 			}
+ 		}
+ 
++		// [R0065] Deterministic contact order. The radix sorts above are stable but key on the particle id alone and on
++		// the rigid node index alone, so equal keys keep the arrival order of the atomicAdd slot allocation in contact
++		// generation. (1) Order each particle's contacts by (rigid node index, normal/separation bits). (2) Redo the
++		// by-rigid sort starting from that canonical order, so each rigid's contacts are ordered by (particle id, ...).
++		// (3) Order each particle's one-way (static) contact slots. See particlesystem.cu, ps_det*.
++		{
++			CUdeviceptr contactsd = mPrimitiveContactsBuf.getDevicePtr();
++			CUdeviceptr remapByParticled = mContactRemapSortedByParticleBuf.getDevicePtr();
++			CUdeviceptr remapByRigidd = mContactRemapSortedByRigidBuf.getDevicePtr();
++			CUdeviceptr contactByRigidd = mContactByRigidBuf.getDevicePtr();
++			CUdeviceptr tempContactByRigidd = mTempContactByRigidBitBuf.getDevicePtr();
++			CUdeviceptr outContactByRigidd = mContactSortedByRigidBuf.getDevicePtr();
++
++			KernelWrangler* wrangler = mGpuKernelWranglerManager->getKernelWrangler();
++			const PxU32 detNumBlocks = 128, detNumThreads = 256;
++
++			{
++				PxCudaKernelParam kernelParams[] =
++				{
++					PX_CUDA_KERNEL_PARAM(contactsd),
++					PX_CUDA_KERNEL_PARAM(remapByParticled),
++					PX_CUDA_KERNEL_PARAM(totalContactCountsd)
++				};
++				CUresult resultR = mCudaContext->launchKernel(wrangler->getCuFunction(PxgKernelIds::PS_DET_SORT_CONTACT_SEGMENTS), detNumBlocks, 1, 1, detNumThreads, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
++				if (resultR != CUDA_SUCCESS)
++					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU ps_detSortContactSegmentsLaunch fail to launch kernel!!\n");
++			}
++
++			{
++				PxCudaKernelParam kernelParams[] =
++				{
++					PX_CUDA_KERNEL_PARAM(contactByRigidd),
++					PX_CUDA_KERNEL_PARAM(remapByParticled),
++					PX_CUDA_KERNEL_PARAM(tempContactByRigidd),
++					PX_CUDA_KERNEL_PARAM(remapByRigidd),
++					PX_CUDA_KERNEL_PARAM(totalContactCountsd)
++				};
++				CUresult resultR = mCudaContext->launchKernel(wrangler->getCuFunction(PxgKernelIds::PS_DET_PREPARE_RIGID_RESORT), detNumBlocks, 1, 1, detNumThreads, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
++				if (resultR != CUDA_SUCCESS)
++					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU ps_detPrepareRigidResortLaunch fail to launch kernel!!\n");
++			}
++
++			// Stable LSD radix sort of the rigid node index, low 32 bits then high 32 bits, on the by-rigid descriptor
++			// only (descriptor 0 of mRadixSortDescBuf, so gridDim.y = 1). Same descriptors and passes as above.
++			PxgCudaBuffer* radixSortDescBuf = mRadixSortDescBuf.begin();
++			CUfunction radixFunction = wrangler->getCuFunction(PxgKernelIds::RS_MULTIBLOCK);
++			CUfunction calculateRanksFunction = wrangler->getCuFunction(PxgKernelIds::RS_CALCULATERANKS_MULTIBLOCK);
++			for (PxU32 word = 0; word < 2; ++word)
++			{
++				if (word == 1)
++				{
++					PxCudaKernelParam copyKernelParams[] =
++					{
++						PX_CUDA_KERNEL_PARAM(contactByRigidd),
++						PX_CUDA_KERNEL_PARAM(tempContactByRigidd),
++						PX_CUDA_KERNEL_PARAM(remapByRigidd),
++						PX_CUDA_KERNEL_PARAM(totalContactCountsd)
++					};
++					CUresult resultR = mCudaContext->launchKernel(wrangler->getCuFunction(PxgKernelIds::RS_COPY_HIGH_32BITS), 32, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, copyKernelParams, sizeof(copyKernelParams), 0, PX_FL);
++					if (resultR != CUDA_SUCCESS)
++						PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU radixSortCopyHigh32Bits fail to launch kernel!!\n");
++				}
++
++				PxU32 startBit = 0;
++				const PxU32 numPass = 8;
++				for (PxU32 i = 0; i < numPass; ++i)
++				{
++					const PxU32 descIndex = i & 1;
++					CUdeviceptr rsDesc = radixSortDescBuf[descIndex].getDevicePtr();
++					PxCudaKernelParam radixSortKernelParams[] =
++					{
++						PX_CUDA_KERNEL_PARAM(rsDesc),
++						PX_CUDA_KERNEL_PARAM(startBit)
++					};
++					CUresult resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
++					if (resultR != CUDA_SUCCESS)
++						PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU detRigidResort fail to launch kernel!!\n");
++					resultR = mCudaContext->launchKernel(calculateRanksFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
++					if (resultR != CUDA_SUCCESS)
++						PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU detRigidResort fail to launch kernel!!\n");
++					startBit += 4;
++				}
++			}
++
++			{
++				PxCudaKernelParam copyKernelParams[] =
++				{
++					PX_CUDA_KERNEL_PARAM(contactByRigidd),
++					PX_CUDA_KERNEL_PARAM(outContactByRigidd),
++					PX_CUDA_KERNEL_PARAM(remapByRigidd),
++					PX_CUDA_KERNEL_PARAM(totalContactCountsd)
++				};
++				CUresult resultR = mCudaContext->launchKernel(wrangler->getCuFunction(PxgKernelIds::RS_COPY_VALUE), 32, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, copyKernelParams, sizeof(copyKernelParams), 0, PX_FL);
++				if (resultR != CUDA_SUCCESS)
++					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU radixSortCopy fail to launch kernel!!\n");
++			}
++
++			if (mMaxParticles)
++			{
++				CUdeviceptr particleSystemsd = getParticleSystemBuffer().getDevicePtr();
++				CUdeviceptr activeParticleSystemsd = getActiveParticleSystemBuffer().getDevicePtr();
++				PxCudaKernelParam kernelParams[] =
++				{
++					PX_CUDA_KERNEL_PARAM(particleSystemsd),
++					PX_CUDA_KERNEL_PARAM(activeParticleSystemsd)
++				};
++				const PxU32 numBlocks = (mMaxParticles + 255) / 256;
++				CUresult resultR = mCudaContext->launchKernel(wrangler->getCuFunction(PxgKernelIds::PS_DET_SORT_ONEWAY_CONTACTS), numBlocks, nbActiveParticleSystems, 1, 256, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
++				if (resultR != CUDA_SUCCESS)
++					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU ps_detSortOneWayContactsLaunch fail to launch kernel!!\n");
++			}
++
++#if PS_GPU_DEBUG
++			CUresult result = mCudaContext->streamSynchronize(mStream);
++			if (result != CUDA_SUCCESS)
++				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU R0065 deterministic contact order fail!!\n");
++#endif
++		}
++
+ 		{
+ 			//create sorted contacts based on mContactRemapSortedByRigidBuf and mContactRemapSortedByParticleBuf
+ 			CUdeviceptr remapByRigidd = mContactRemapSortedByRigidBuf.getDevicePtr();
+@@ -2194,6 +2313,23 @@ namespace physx
+ #endif
+ 			}
+ 
++			// [R0065] the attachment kernel above adds its particle deltas in fixed point (mDetAccum); add the sums to
++			// mAccumDeltaP here, one thread per particle, on the same stream (stock: float atomicAdd into mAccumDeltaP)
++			if (nbActiveParticleSystems)
++			{
++				const CUfunction detApplyFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::PS_DET_APPLY_ATTACHMENT_DELTAS);
++				PxCudaKernelParam detParams[] =
++				{
++					PX_CUDA_KERNEL_PARAM(particleSystemd),
++					PX_CUDA_KERNEL_PARAM(activeParticleSystemd)
++				};
++				const PxU32 detThreads = 256;
++				const PxU32 detBlocks = PxClamp((mMaxParticles + detThreads - 1) / detThreads, 1u, 1024u);
++				CUresult detResult = mCudaContext->launchKernel(detApplyFunction, detBlocks, nbActiveParticleSystems, 1, detThreads, 1, 1, 0, solverStream, detParams, sizeof(detParams), 0, PX_FL);
++				PX_ASSERT(detResult == CUDA_SUCCESS);
++				PX_UNUSED(detResult);
++			}
++
+ 			/*accumulateRigidDeltas(prePrepDescd, solverCoreDescd, sharedDescd, artiCoreDescd,
+ 				rigidAttachmentIds, totalRigidAttachmentsd, solverStream, true, 1.f, isTGS);*/
+ 
+diff --git a/physx/source/gpusimulationcontroller/src/PxgSimulationCore.cpp b/physx/source/gpusimulationcontroller/src/PxgSimulationCore.cpp
+index 5c031d0..50443d1 100644
+--- a/physx/source/gpusimulationcontroller/src/PxgSimulationCore.cpp
++++ b/physx/source/gpusimulationcontroller/src/PxgSimulationCore.cpp
+@@ -200,6 +200,7 @@ PxgParticleSystemBuffer::PxgParticleSystemBuffer(PxgHeapMemoryAllocatorManager*
+ 	particleOneWayContactsSurfaceVelocities(heapMemoryManager, PxsHeapStats::eSIMULATION_PARTICLES),
+ 	particleOneWayContactCount(heapMemoryManager, PxsHeapStats::eSIMULATION_PARTICLES),
+ 	reverseLookup(heapMemoryManager, PxsHeapStats::eSIMULATION_PARTICLES),
++	detAccum(heapMemoryManager, PxsHeapStats::eSIMULATION_PARTICLES),
+ 	phase_group_to_material_handle(heapMemoryManager, PxsHeapStats::eSIMULATION_PARTICLES),
+ 	derivedPBDMaterialProperties(heapMemoryManager, PxsHeapStats::eSIMULATION_PARTICLES),
+ 	user_particle_buffer(heapMemoryManager, PxsHeapStats::eSIMULATION_PARTICLES),
