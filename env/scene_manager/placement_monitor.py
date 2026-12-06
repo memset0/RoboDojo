@@ -333,7 +333,10 @@ class PlacementContactMonitor:
         self._views_built = bool(self._views)
 
     def _record_substep_views(self):
-        dt = float(self._sim.get_physics_dt()) if self._sim is not None else 0.0
+        # The bound simulation is the IsaacLab env (DirectRLEnv), whose physics step is ``physics_dt``.
+        dt = float(getattr(self._sim, "physics_dt", 0.0) or 0.0) if self._sim is not None else 0.0
+        if not dt > 0.0:
+            return
         pad_contacts = defaultdict(set)
         for (env_idx, item), (view, kinds) in self._views.items():
             if env_idx not in self._active:
