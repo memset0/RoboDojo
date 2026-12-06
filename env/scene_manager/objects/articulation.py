@@ -75,6 +75,7 @@ class ArticulationObject(SingleArticulation):
         self.init_scale = scale
         if self.physics_cfg.get("fixed_base", False):
             self.fix_root_link()
+        self._disable_articulation_sleep()
         self._configured_total_mass = self._read_configured_total_mass()
         super().__init__(
             prim_path=self._prim_path,
@@ -121,6 +122,20 @@ class ArticulationObject(SingleArticulation):
             )
             indices = self._backend_utils.resolve_indices(None, 1, self._device)
             self._articulation_view._physics_view.set_dof_velocities(velocities, indices)
+
+    def _disable_articulation_sleep(self):
+        """Keep the articulation awake, so that it behaves the same on every physics device.
+
+        With ``cuda`` physics IsaacLab enables PhysX's direct GPU API, and PhysX then never copies
+        sleep data back to the host (``PxgSolverCore::gpuMemDMAbackSolverBodies`` and
+        ``PxgContext`` skip it), so an articulation there never falls asleep. With ``cpu``
+        physics it does, which freezes a slowly settling joint (a toaster knob) part-way.
+        A zero sleep threshold gives both devices the never-asleep behaviour.
+        """
+        asset = get_current_stage().GetPrimAtPath(self._prim_path)
+        for prim in Usd.PrimRange(asset):
+            if prim.HasAPI(UsdPhysics.ArticulationRootAPI):
+                PhysxSchema.PhysxArticulationAPI.Apply(prim).CreateSleepThresholdAttr().Set(0.0)
 
     def fix_root_link(self):
         """Anchor the articulation's base body without adding a second world joint."""
