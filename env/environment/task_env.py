@@ -54,6 +54,9 @@ class TaskEnv(BaseEnv):
             task_config=config.task_env,
         )
 
+        if self.independent_layouts:
+            self.scene_manager.layout_manager.use_independent_object_ids()
+
         self.robot_manager._load_camera_cfg(config.camera)
         self.capture_config = config.camera
         self.camera_config = config.camera

@@ -69,6 +69,7 @@ class LayoutManager:
         self.env_roots = [f"/World/envs/env_{env_idx}" for env_idx in range(self.num_envs)]
         self.caption_info = dict()
         self._object_id_counters = 0
+        self._layout_object_counters = None
         self.scene_config = scene_config
         self.task_config = task_config
         self.process_config()
@@ -894,6 +895,12 @@ class LayoutManager:
         prim_path = f"{env_root}/{type}/{cat_name}/{inst_name}"
         return (prim_path, inst_name)
 
+    def use_independent_object_ids(self):
+        """Allocate the same instance names as a fresh single-layout environment."""
+        if self._object_id_counters or self._layout_object_counters is not None:
+            raise ValueError("select the layout name scope before allocating any objects")
+        self._layout_object_counters = [0] * self.num_envs
+
     def _get_next_object_id(self, env_idx: int, cat_name: str, model_idx: int, type: str) -> int:
         """Get the next available ID for a category in the specified environment.
 
@@ -906,9 +913,13 @@ class LayoutManager:
         Returns:
             Next available integer ID for this category
         """
-        while is_prim_path_valid(
-            f"{self.env_roots[env_idx]}/{type}/{cat_name}/{cat_name}_{model_idx}_{self._object_id_counters}"
-        ):
-            self._object_id_counters += 1
-        self._object_id_counters += 1
-        return self._object_id_counters
+        counters = self._layout_object_counters
+        ordinal = self._object_id_counters if counters is None else counters[env_idx]
+        while is_prim_path_valid(f"{self.env_roots[env_idx]}/{type}/{cat_name}/{cat_name}_{model_idx}_{ordinal}"):
+            ordinal += 1
+        ordinal += 1
+        if counters is None:
+            self._object_id_counters = ordinal
+        else:
+            counters[env_idx] = ordinal
+        return ordinal
