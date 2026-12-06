@@ -7,14 +7,32 @@ patch for NVIDIA PhysX 5.6.1 and the scripts to build and install a replacement 
 
 No binaries are included. The omni.physx build pulls NVIDIA-licensed prebuilt Kit extensions, so you build it locally.
 
+## RoboDojo versions
+
 | Branch | RoboDojo base |
 |---|---|
-| `det-physx-f57e163` | `f57e1633ffed59761bc8e568cfe7530c4b33381c` |
-| `det-physx-a2bf7a7` | `a2bf7a7e640eea2d9df9e8d8b967c809d079ad13` |
+| `det-physx-a2bf7a7` | `a2bf7a7e640eea2d9df9e8d8b967c809d079ad13` (2026-12-04) |
+| `det-physx-f57e163` | `f57e1633ffed59761bc8e568cfe7530c4b33381c` (before 2026-12-04) |
 
-Both bases install Isaac Sim 5.1.0 (`isaacsim[all,extscache]==5.1.0`). Both ship the same omni.physx 107.3.26 binaries:
-the same sha256 of `libomni.physx.plugin.so` and `libPhysXGpu_64.so`. So the same stack serves both. The measurements
-below were made on `f57e1633`.
+The two branches carry the same files. Everything under `third_party/physx-det/` and `src/eval_client/physx_threads.py`
+is byte-identical. `src/eval_client/main.py` differs a lot between the two versions, so the 5-line hook sits at a
+different line. In both, it runs right after `add_zero_delay_kit_args(args_cli)` and right before
+`AppLauncher(args_cli)`.
+
+Both bases install Isaac Sim 5.1.0 (`isaacsim[all,extscache]==5.1.0`, in the `Dockerfile` and `scripts/install.sh`). Both
+ship the same omni.physx 107.3.26 binaries: the same sha256 of `libomni.physx.plugin.so` and `libPhysXGpu_64.so`. So the
+same stack serves both. The measurements in [Measured result](#measured-result) were made on `f57e1633`. What was
+checked on each branch is in [Verified on each branch](#verified-on-each-branch).
+
+To add the fix to another checkout of one of these versions, cherry-pick the branch's commits on top of its base:
+
+```bash
+git fetch <remote> det-physx-a2bf7a7
+git cherry-pick a2bf7a7e640eea2d9df9e8d8b967c809d079ad13..FETCH_HEAD   # for f57e1633: det-physx-f57e163, f57e1633..FETCH_HEAD
+```
+
+On another RoboDojo version, the cherry-pick may conflict in `src/eval_client/main.py`. In that case, keep the 5 lines
+directly before `app_launcher = AppLauncher(args_cli)`. The rest of the change consists of new files only.
 
 ## What is nondeterministic in stock Isaac Sim 5.1 + RoboDojo
 
@@ -82,6 +100,72 @@ sm_90.
   majority state. Idle runs were bit-identical to the default 8 threads over all 4,862 steps. We measured no cost
   (replay 44.4 s, against 44.6–47.5 s with 8 threads).
 
+## Verified on each branch
+
+Checked on 2026-12-06 on each branch's own commit, with NVIDIA H200 GPUs, one GPU per process.
+
+- **Stack.** This branch's `make-stack.sh` assembled the 31 extensions from the build used in
+  [Measured result](#measured-result) (the patched tag, gcc 11.4, CUDA 12.8, sm_90). `build-physx.sh` and `build-omni.sh`
+  were not run again for this check. In the stack, `libomni.physx.plugin.so` has sha256 `1b0581e7…` and
+  `libPhysXGpu_64.so` has `2c54677b…`.
+- **Install.** `install-det-physx.sh --sibling` made one new environment per branch, from a venv with RoboDojo's
+  dependencies and Isaac Sim 5.1.0 installed by pip. The RoboDojo checkout in it was at the branch commit. Then
+  `install-det-physx.sh --check` ran `selfcheck.py`.
+- **Replay.** An external replay checker ran each recorded control sequence twice, each time in a fresh process. The
+  checker is not part of this repository. It starts Isaac Sim through Isaac Lab's `AppLauncher` with its own script,
+  not through `src/eval_client/main.py`, and builds the task from the branch's checkout. It hashes the full state after
+  every physics step, as described in
+  [What is nondeterministic](#what-is-nondeterministic-in-stock-isaac-sim-51--robodojo), with Kit's default of 8 PhysX
+  worker threads. The control sequences were recorded on `f57e1633`. On `a2bf7a7e` the same seed and layout place the
+  objects slightly differently (the pour bottle starts 2.9 mm from where it was recorded), so there the same actions
+  run on a slightly different scene.
+- **Sanity scan** of every replay run:
+  - no log line matches the PhysX warnings that `src/eval_client/physx_warning_monitor.py` reacts to, or a CUDA error;
+  - no NaN or Inf in the recorded state;
+  - rigid bodies and robot links stay at or below 10 m/s, and particles at or below 20 m/s;
+  - no object goes below z = −0.05 m;
+  - the process ends normally.
+
+  Objects that the task reset parks far above the scene (z > 1000 m) fall freely there; they are left out of the speed
+  bound.
+- **Eval client.** `scripts/eval_policy.sh` (task `fill_egg_holder`, `arx_x5`, policy `DP`) started
+  `src/eval_client/main.py` from a checkout of the branch, with the stock Isaac Sim 5.1.0 environment. The hook is pure
+  Python and does not depend on the PhysX stack. A wrapper around `main.py`, outside RoboDojo's code:
+  - recorded Kit's settings once `AppLauncher` had started Kit, and again when Isaac Lab's `SimulationContext.reset`
+    created the PhysX scene;
+  - compared the process's threads before and after that reset (PhysX names its workers `PxWorkerNN`, but does not
+    apply thread names on Linux);
+  - replaced the policy-server client with a stub, and stopped the client at the stub's first call, at the end of the
+    first reset. No policy server ran.
+
+| Check | `det-physx-a2bf7a7` (RoboDojo `a2bf7a7e`) | `det-physx-f57e163` (RoboDojo `f57e1633`) |
+|---|---|---|
+| `bash -n` on the scripts; `py_compile` on `main.py`, `physx_threads.py`, `selfcheck.py`; patch hashes | pass | pass |
+| `install-det-physx.sh --sibling`, then `--check` | ok: Isaac Sim maps the rebuilt `libomni.physx.plugin.so` and `libPhysXGpu_64.so`, and nothing from the source environment | ok, same |
+| `pour_liquid_into_cup` (seed 1, layout 2, device `cpu`), two runs | identical at all 2,552 steps; success at control tick 171 in both | identical at all 2,552 steps; success at tick 171 in both; the same digest sequence as in [Measured result](#measured-result) |
+| `fold_clothes` (seed 1, layout 8, device `cuda:0`), two runs | identical at all 3,642 steps; success at tick 280 in both | identical at all 3,642 steps; success at tick 280 in both; the same digest sequence as in [Measured result](#measured-result) |
+| Sanity scan of the 4 replay runs | 4 pass | fold: 2 pass; pour: 2 warn, for a known message only (below) |
+| Eval client, default | Kit's `/persistent/physics/numThreads` is 0 from Kit's start through the first reset (842 physics steps), with PhysX's own dispatcher selected (`/physics/physxDispatcher` true); the first `SimulationContext.reset` added no thread | the same 0 and dispatcher through the first reset (842 physics steps); threads not compared |
+| Eval client, `ROBODOJO_PHYSX_NUM_THREADS=kit` (control) | 8; the first reset ran (842 physics steps) | not run yet |
+
+Highest speeds in the replay runs: rigid bodies 0.35 m/s, fluid particles 2.0 m/s, garment particles 3.6 m/s, robot
+links 1.1 m/s.
+
+Known message: on `f57e1633`, `omni.physicsschema.plugin` logs 2 `[Error]` lines when the pour scene loads. The bottle
+asset (`wuliangye`) has a nested rigid body without an xformstack reset. This is a load-time check of the asset, and
+stock Isaac Sim logs the same lines on that version. We did not see it on `a2bf7a7e`.
+
+Not verified:
+- a build from scratch by `build-physx.sh` and `build-omni.sh` on these branches (the stack came from the earlier build,
+  see above);
+- `--env` and `--restore`, conda environments, and the `Dockerfile` (only `--sibling` on a venv);
+- the rebuilt stack together with `main.py`: the replay runs used the checker's launcher, and the eval-client runs used
+  stock Isaac Sim;
+- a full evaluation with a policy server;
+- the busy-host `fill_egg_holder` case on these branches (measured on `f57e1633` only, see
+  [Measured result](#measured-result));
+- GPUs other than H200, and rendering.
+
 ## Limits
 
 - **Not the shipped binaries.** On rigid tasks the rebuilt stack is deterministic, but from some step on it differs from
@@ -126,6 +210,8 @@ Options:
 - `PHYSX_SRC=<checkout>` uses an existing PhysX checkout; it must be at the tag commit.
 - `PHYSX_DET_PATCH=0` builds the unpatched tag, as a control.
 - `make-stack.sh` with `ISAACSIM_PREFIX=<env>` checks the stack against your Isaac Sim install.
+- After a patch change that touches only the GPU sources, re-run `build-physx.sh` and `make-stack.sh`. `make-stack.sh`
+  takes `libPhysXGpu_64.so` from the SDK build, so `build-omni.sh` need not run again.
 
 The PhysX build uses NVIDIA's `linux-carbonite` preset switches with gcc as the host compiler (the tag's preset expects
 clang). It also uses the reduced GPU architecture list; for `CUDA_ARCHS=90` that is exactly `patches/build-sm90-only.patch`.
@@ -175,14 +261,24 @@ appends `--/persistent/physics/numThreads=N` to `--kit_args`. The value then rea
 3. A command-line setting overrides the value stored in Kit's `user.config.json`.
 4. omni.physx reads the setting when it creates the first PhysX scene and rebuilds its CPU dispatcher with N threads.
 
+Both RoboDojo versions pin the same Isaac Lab (`afca7b09`). Its `AppLauncher` removes the `kit_args` from `sys.argv`
+again once Kit is up. The client's in-process restart (`os.execv` with `sys.argv`) therefore starts `main.py` with the
+original command line, and the hook runs again. The hook covers RoboDojo's eval client only. A program that starts Isaac
+Sim some other way must pass `--/persistent/physics/numThreads=0` itself.
+
 | `ROBODOJO_PHYSX_NUM_THREADS` | Effect |
 |---|---|
 | unset or empty | `0` (deterministic) |
 | `0`, `2`, `3`, … | that number of worker threads |
-| `kit` | adds nothing; Kit's own setting applies (stock behaviour, 8 by default) |
+| `kit` | adds nothing; Kit's own setting applies: 8 by default, or a value an earlier run saved (see below) |
 | `1`, negative, or not a number | refused: the client exits before starting Kit |
 
 An explicit `--/persistent/physics/numThreads=N` in `--kit_args` takes precedence; 1 is refused there too.
+
+Kit saves `/persistent/` settings in `user.config.json` in its data directory, and it saves a value given on the
+command line too: after a run of the eval client, that file holds `numThreads` 0. So Isaac Sim started later from the
+same data directory without the argument may get 0 as well, also with `ROBODOJO_PHYSX_NUM_THREADS=kit`. To get 8 for
+certain, set `ROBODOJO_PHYSX_NUM_THREADS=8`.
 
 ## Files
 
@@ -193,7 +289,7 @@ An explicit `--/persistent/physics/numThreads=N` in `--kit_args` takes precedenc
 | `patches/SHA256SUMS` | the scripts refuse patches that do not match it |
 | `scripts/build-physx.sh` | PhysX SDK: clone, patch, preset, `checked` build |
 | `scripts/build-omni.sh` | omni.physx extensions against that SDK (`--devphysx`) |
-| `scripts/make-stack.sh` | the 31-extension replacement set, with version rewrite and hashes |
+| `scripts/make-stack.sh` | the 31-extension replacement set, with version rewrite and hashes; the GPU library comes from the SDK build |
 | `scripts/install-det-physx.sh` | install in place or as a sibling, restore, check |
 | `scripts/selfcheck.py` | what `--check` runs inside Isaac Sim |
 
