@@ -8,7 +8,9 @@ patch for NVIDIA PhysX 5.6.1 and the scripts to build and install a replacement 
 No binaries are included. The omni.physx build pulls NVIDIA-licensed prebuilt Kit extensions, so you build it locally.
 
 Branch `native-gpu-1204` adds **native GPU physics**: every RoboDojo task runs on `cuda:0`, with three more patches to
-the same PhysX / omni.physx build (stack `gpu1`) and three RoboDojo commits. See [Native GPU](#native-gpu-cuda0-for-every-task).
+the same PhysX / omni.physx build (stack `gpu1`) and four RoboDojo commits. See [Native GPU](#native-gpu-cuda0-for-every-task).
+One of them keeps articulations awake on every device, which also changes the default `cpu` lane
+([Sleeping articulations](#sleeping-articulations)).
 
 ## RoboDojo versions
 
@@ -16,7 +18,7 @@ the same PhysX / omni.physx build (stack `gpu1`) and three RoboDojo commits. See
 |---|---|---|
 | `det-physx-a2bf7a7` | `a2bf7a7e640eea2d9df9e8d8b967c809d079ad13` (2026-12-04) | `det2` |
 | `det-physx-f57e163` | `f57e1633ffed59761bc8e568cfe7530c4b33381c` (before 2026-12-04) | `det2` |
-| `native-gpu-1204` | `det-physx-a2bf7a7` plus native GPU (three RoboDojo commits, the `gpu1` patches) | `det2`, `gpu1` |
+| `native-gpu-1204` | `det-physx-a2bf7a7` plus native GPU (four RoboDojo commits, the `gpu1` patches) | `det2`, `gpu1` |
 
 The two `det-physx-*` branches carry the same files. Everything under `third_party/physx-det/` and
 `src/eval_client/physx_threads.py` is byte-identical. `native-gpu-1204` builds `det2` exactly as they do (same patch, same
@@ -211,7 +213,11 @@ dynamics into PhysX's direct GPU API (`PxSceneFlag::eENABLE_DIRECT_GPU_API`). Un
 - contact-report flags are removed from every rigid pair, so contact reports stay empty;
 - omni.physx does not fetch particle data (fluid and particle cloth) back to USD;
 - a pose write through the direct API marks disabled colliders as updated for the broadphase, which corrupts slot 0
-  of the GPU broadphase.
+  of the GPU broadphase;
+- sleep data is not copied back to the host (`PxgSolverCore::gpuMemDMAbackSolverBodies`, and `PxgContext` skips the
+  articulation copy and the post-solve tasks that feed the island manager), so nothing ever falls asleep on `cuda:0`.
+  On `cpu` the same solver runs with readback, and articulations fall asleep at PhysX's default threshold: RoboDojo's
+  articulated assets author `PhysxArticulationAPI` without a `sleepThreshold`.
 
 ### The fixes
 
@@ -222,6 +228,7 @@ dynamics into PhysX's direct GPU API (`PxSceneFlag::eENABLE_DIRECT_GPU_API`). Un
 | `gpu1-03` | `libomni.physx.plugin.so` | `fetchParticles` still downloads particle positions under suppressed readback if `/physics/updateParticlesToUsd` is set (RoboDojo's `FluidObject` sets it), and writes them to USD. Only such scenes pay for one copy of the particles per step |
 | RoboDojo `scene_manager` | `env/scene_manager/scene_manager.py` | creates fluid objects on CUDA. The guard that skipped them dates from the initial commit |
 | RoboDojo `placement_monitor` (two commits) | `env/scene_manager/placement_monitor.py` | on CUDA, reads item–support and item–finger contacts from `RigidContactView`s. With empty contact reports, organize_table's `is_released_and_supported` could never be true on `cuda:0` (new in 12-04) |
+| RoboDojo `articulation` | `env/scene_manager/objects/articulation.py` | sets `physxArticulation:sleepThreshold = 0` on every articulated object when it is constructed, so it never sleeps on either device. It changes nothing on `cuda:0` and aligns `cpu` with it ([Sleeping articulations](#sleeping-articulations)) |
 
 Build the stack with `PHYSX_STACK=gpu1` ([Build](#build)) and install it like `det2`. Use it with 0 PhysX worker threads,
 as `det2`. `gpu1` replaces `det2`; it is never installed on top of it.
@@ -235,7 +242,7 @@ exists, otherwise a scripted hold. Every run got the sanity scan described in
 
 | Class | Tasks | Stock `cuda:0` | `gpu1` + this branch on `cuda:0` |
 |---|---|---|---|
-| Articulation | fill_egg_holder, make_toast, make_toast_random, press_by_number, store_laptop_and_headphones, store_laptop_and_headphones_random, swap_blocks | starts (12-04 reads articulation properties through `_to_numpy`); the egg holder's lid, a CPU-fallback mesh, lags `cpu` by up to 0.77 rad while the gripper pushes it shut | lid within 1e-3 rad of `cpu` except a one-tick snap on `cpu` (largest gap 0.043 rad); in the scripted holds, articulated-object joints within 2.2e-3 rad of `cpu`. make_toast's knob differs by 0.065 rad because it sleeps on `cpu` only (below) |
+| Articulation | fill_egg_holder, make_toast, make_toast_random, press_by_number, store_laptop_and_headphones, store_laptop_and_headphones_random, swap_blocks | starts (12-04 reads articulation properties through `_to_numpy`); the egg holder's lid, a CPU-fallback mesh, lags `cpu` by up to 0.77 rad while the gripper pushes it shut | lid within 1e-3 rad of `cpu` except a one-tick snap on `cpu` (largest gap 0.043 rad); in the scripted holds, articulated-object joints within 2.2e-3 rad of `cpu`. Without the `articulation` commit, make_toast's knob differs by 0.065 rad because it sleeps on `cpu` only; with it, by at most 3e-8 rad (below) |
 | Conveyor | match_and_pick_from_conveyor, pick_from_conveyor_by_image | objects drop through the belt onto the frame and never move; the grasp basket falls to the floor | the belt carries every object 4.00 mm per control tick (0.1 m/s), as on `cpu`; largest gap to `cpu` 0.54 mm |
 | Fluid | pour_by_language, pour_liquid_into_cup, pour_liquid_into_cup_random | no liquid (skipped). Removing only the guard leaves the particles where they fell in USD, and the reset fails its stability check | every particle present (6,072 in pour_liquid_into_cup, 3 × 1,921 in pour_by_language); pour_liquid_into_cup succeeds at control tick 171 on both devices; liquid centroids within 0.3 mm of `cpu` at the end |
 | Placement contacts | organize_table | 0 of 100 ticks with a support contact | the same support contacts as `cpu`, tick for tick (100 of 100) |
@@ -258,9 +265,32 @@ any action:
   grasping or pushing amplifies that. The likely reason: the saved poses are written through USD and the CPU API on
   `cpu`, and through the direct GPU API on `cuda:0`;
 - link poses are read back through different paths (at most 6e-8 m apart);
-- articulations fall asleep on `cpu` only, because the direct GPU API never copies sleep data back.
+- without the `articulation` commit, articulations also fall asleep on `cpu` only. This branch removes that cause.
 
 Record and replay on one device.
+
+### Sleeping articulations
+
+On `cuda:0` an articulation never falls asleep ([What `cuda:0` changes](#what-cuda0-changes)). On stock `cpu` it does,
+and a joint that settles slowly freezes part-way: make_toast's toaster knob stays at −0.0083 rad with velocity exactly 0
+in 95 % of samples on `cpu`, while on `cuda:0` it keeps settling to −0.073 rad. The `articulation` commit gives both
+devices the never-asleep behaviour. Measured with stock PhysX on `cpu` against `gpu1` on `cuda:0`, same controls:
+
+- make_toast (seed 0, layout 0, a scripted 300-tick hold): the knob's largest gap between the devices drops from
+  0.065 rad to 3e-8 rad over the 300 ticks, and both robots are bit-identical for all 300 ticks. The breads still start
+  up to 7.3 mm apart (the reset, above);
+- swap_blocks: the spring button's largest gap drops from 8.1e-3 to 7e-6;
+- fill_egg_holder: no help where the robot drives the joint. The gripper pushes the lid shut, so the lid follows the
+  contact, and the contact starts from eggs that the reset left mm apart. The lid's one-tick transient reaches
+  0.165 rad (0.043 rad without the commit); the end state is the same.
+
+On `cuda:0` it changes nothing: make_toast on `gpu1` with and without the commit is bit-identical at every one of
+3,842 recorded physics steps.
+
+**It changes the stock `cpu` lane.** On `cpu`, articulated objects that used to freeze while settling now settle
+fully, as on `cuda:0`. Episodes with articulated objects (the seven articulation tasks above) that were recorded on
+`cpu` before this commit will not replay bit-identically after it. Leave the commit out if the `cpu` lane must stay as
+it was.
 
 Not verified for native GPU:
 - more than one episode per task (an illegal-address crash reported for make_toast_random did not occur in our run);
@@ -270,6 +300,8 @@ Not verified for native GPU:
 - `reset_drive_targets` writes USD drive targets, which the direct GPU API ignores; this did not show in the resets
   above, but a layout change that changes an articulation's drives could carry targets over;
 - which of `gpu1-01` and `gpu1-02` changes organize_table and the egg-holder lid (no build with one of them alone);
+- the `articulation` commit on `cpu` for press_by_number, make_toast_random and the two store_laptop_and_headphones
+  tasks (measured only for make_toast, swap_blocks and fill_egg_holder);
 - rendering of liquid on `cuda:0`, GPUs other than H200, RoboDojo `f57e1633`, `src/eval_client/main.py` with `gpu1`,
   and a full evaluation with a policy server.
 
@@ -292,6 +324,10 @@ Checked on 2026-12-06 on the branch's own files.
 - **Replay.** push_T (seed 2, layout 5) and pour_liquid_into_cup (seed 1, layout 2) on `cuda:0` with 0 PhysX worker
   threads, the tested `gpu1` stack and this branch's RoboDojo files gave the same state hash at every physics step as the
   runs above (1,942 and 2,552 steps); success at control ticks 110 and 171; sanity scan passed.
+- **Replay with the `articulation` commit.** On `cuda:0` with 0 PhysX worker threads and the tested `gpu1` stack, push_T
+  (1,942 steps) and make_toast (seed 0, layout 0, the scripted 300-tick hold; 3,842 steps) gave the same state hash at
+  every physics step as before the commit. On `cpu` with stock PhysX, make_toast gave the same state hash at every step
+  as the measurement in [Sleeping articulations](#sleeping-articulations). The sanity scan passed on all of them.
 
 ## Build
 
