@@ -114,6 +114,9 @@ class ControlManager:  # Control sequences for all environments
     def get_empty(self, env_idx_list=None):
         if env_idx_list is None:
             env_idx_list = list(range(self.num_envs))
+        sessions = getattr(getattr(self.robot_manager, "sim", None), "layout_sessions", None)
+        if sessions is not None and sessions.serving:
+            return [i for i in env_idx_list if self.control_queue[i].is_empty()]
         result = []
         for i in range(self.num_envs):
             if i not in env_idx_list:

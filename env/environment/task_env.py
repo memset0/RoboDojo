@@ -176,6 +176,11 @@ class TaskEnv(BaseEnv):
         if self.placement_monitor is not None:
             self.placement_monitor.reset()
 
+    def step_layout(self, slot, meta_control):
+        if self.layout_sessions is None:
+            raise RuntimeError("enable independent_layouts to step a specific layout")
+        return self.layout_sessions.control_step(slot, self.robot_manager, meta_control)
+
     def step(self, meta_control_list: List[ControlSeq]):
         if self.layout_sessions is not None and self.layout_sessions.serving:
             raise RuntimeError("use the selected layout for robot actions")

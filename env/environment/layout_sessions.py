@@ -128,6 +128,45 @@ class LayoutSessions:
             raise
         return self.ticks[slot]
 
+    def control_step(self, slot, robot_manager, meta_control):
+        """Apply one native RoboDojo control to the X5s in a single layout, in physics-step units."""
+        from isaaclab.actuators import ImplicitActuator
+        from env.robot_manager.control_manager import MetaControl
+        import torch
+
+        self._check(slot)
+        if not isinstance(meta_control, MetaControl):
+            raise TypeError("expected one RoboDojo MetaControl")
+        robots = {}
+        for (i, name), view in self.robots.items():
+            if i != slot:
+                continue
+            asset = robot_manager.scene[name]
+            if any(type(a) is not ImplicitActuator for a in asset.actuators.values()):
+                raise NotImplementedError("an explicit actuator needs its own layout-local state")
+            if asset.instantaneous_wrench_composer.active or asset.permanent_wrench_composer.active:
+                raise NotImplementedError("external wrenches require a scoped force command")
+            robots[name] = asset, view
+        if not robots:
+            raise RuntimeError("no robot articulations are attached to the layout")
+        commands = [None] * len(self.roots)
+        commands[slot] = meta_control
+        try:
+            robot_manager.control_robot(commands)
+            for asset, view in robots.values():
+                # IsaacLab's ImplicitActuator returns these commands unmodified.
+                # Keep RoboDojo's gripper conversion and mimic targets, then write the one selected row.
+                rows = slice(slot, slot + 1)
+                positions = asset.data.joint_pos_target[rows].contiguous()
+                indices = torch.zeros(1, device=positions.device, dtype=torch.int32)
+                view.set_dof_actuation_forces(asset.data.joint_effort_target[rows].contiguous(), indices)
+                view.set_dof_position_targets(positions, indices)
+                view.set_dof_velocity_targets(asset.data.joint_vel_target[rows].contiguous(), indices)
+            return self.advance(slot, 1)
+        except Exception:
+            self.failed = True
+            raise
+
     def joint_action(self, slot, robot, joint, target_rad, steps):
         """Set one X5 revolute drive, then advance only its owning slot."""
         self._check(slot)

@@ -145,7 +145,12 @@ class RobotManager:
         key = self.robot_key[self.robot_list.index(robot)]
         entity_link = key.body_names
         env_origin_pos = deepcopy(self.scene.env_origins)
-        link_pose = key.data.body_link_pose_w.clone()
+        sessions = getattr(self.sim, "layout_sessions", None)
+        if sessions is not None and sessions.serving:
+            link_pose = key.root_physx_view.get_link_transforms()
+            link_pose = torch.cat((link_pose[..., :3], link_pose[..., 6:7], link_pose[..., 3:6]), dim=-1)
+        else:
+            link_pose = key.data.body_link_pose_w.clone()
 
         if link_name not in entity_link:
             raise ValueError(f"Link name {link_name} not found in robot {robot.robot_name}")
@@ -176,7 +181,8 @@ class RobotManager:
         results = {}
         key = self.robot_key[self.robot_list.index(robot)]
         arm_indices = robot.arm_joint_indices
-        joint_state = key.data.joint_pos.clone()
+        sessions = getattr(self.sim, "layout_sessions", None)
+        joint_state = key.root_physx_view.get_dof_positions() if sessions is not None and sessions.serving else key.data.joint_pos.clone()
         for env_idx in range(self.num_envs):
             if env_idx in env_idx_list:
                 joints = deepcopy(joint_state[env_idx][arm_indices])
@@ -192,7 +198,8 @@ class RobotManager:
         results = {}
         key = self.robot_key[self.robot_list.index(robot)]
         gripper_indices = robot.gripper_joint_indices
-        joint_state = key.data.joint_pos.clone()
+        sessions = getattr(self.sim, "layout_sessions", None)
+        joint_state = key.root_physx_view.get_dof_positions() if sessions is not None and sessions.serving else key.data.joint_pos.clone()
         for env_idx in range(self.num_envs):
             if env_idx in env_idx_list:
                 joints = deepcopy(joint_state[env_idx][gripper_indices])
