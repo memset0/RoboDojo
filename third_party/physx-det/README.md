@@ -146,7 +146,8 @@ Checked on 2026-12-06 on each branch's own commit, with NVIDIA H200 GPUs, one GP
 | `fold_clothes` (seed 1, layout 8, device `cuda:0`), two runs | identical at all 3,642 steps; success at tick 280 in both | identical at all 3,642 steps; success at tick 280 in both; the same digest sequence as in [Measured result](#measured-result) |
 | Sanity scan of the 4 replay runs | 4 pass | fold: 2 pass; pour: 2 warn, for a known message only (below) |
 | Eval client, default | Kit's `/persistent/physics/numThreads` is 0 from Kit's start through the first reset (842 physics steps), with PhysX's own dispatcher selected (`/physics/physxDispatcher` true); the first `SimulationContext.reset` added no thread | the same 0 and dispatcher through the first reset (842 physics steps); threads not compared |
-| Eval client, `ROBODOJO_PHYSX_NUM_THREADS=kit` (control) | 8; the first reset ran (842 physics steps) | not run yet |
+| Eval client, `ROBODOJO_PHYSX_NUM_THREADS=kit` (control), fresh Kit data directory | 8; the first reset ran (842 physics steps) | 8 through the first reset (842 physics steps); the first `SimulationContext.reset` added 8 threads |
+| Eval client, `ROBODOJO_PHYSX_NUM_THREADS=kit`, Kit's `user.config.json` taken from a default run | not run | 0: Kit used the saved value; the first `SimulationContext.reset` added no thread |
 
 Highest speeds in the replay runs: rigid bodies 0.35 m/s, fluid particles 2.0 m/s, garment particles 3.6 m/s, robot
 links 1.1 m/s.
@@ -275,10 +276,12 @@ Sim some other way must pass `--/persistent/physics/numThreads=0` itself.
 
 An explicit `--/persistent/physics/numThreads=N` in `--kit_args` takes precedence; 1 is refused there too.
 
-Kit saves `/persistent/` settings in `user.config.json` in its data directory, and it saves a value given on the
-command line too: after a run of the eval client, that file holds `numThreads` 0. So Isaac Sim started later from the
-same data directory without the argument may get 0 as well, also with `ROBODOJO_PHYSX_NUM_THREADS=kit`. To get 8 for
-certain, set `ROBODOJO_PHYSX_NUM_THREADS=8`.
+Kit saves `/persistent/` settings in `user.config.json` in its data directory (`data/Kit/Isaac-Sim/5.1/` under Kit's
+portable root, if one is set). It saves a value given on the command line too, so after a run of the eval client
+that file holds `numThreads` 0. A later Isaac Sim start that reads the same file and does not pass the argument also
+gets 0. We checked this for the eval client with `ROBODOJO_PHYSX_NUM_THREADS=kit`; see
+[Verified on each branch](#verified-on-each-branch). To get 8 worker threads again, set `ROBODOJO_PHYSX_NUM_THREADS=8`
+(Kit then saves 8), or remove `numThreads` from that file.
 
 ## Files
 
