@@ -125,6 +125,11 @@ from env.camera_manager.capture.render_sync import add_zero_delay_kit_args
 
 add_zero_delay_kit_args(args_cli)
 
+# PhysX CPU worker threads: 0 by default, so results do not depend on thread scheduling (see physx_threads.py).
+from src.eval_client.physx_threads import add_physx_thread_kit_args
+
+add_physx_thread_kit_args(args_cli)
+
 # launch omniverse app
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
