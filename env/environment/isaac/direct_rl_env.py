@@ -7,6 +7,9 @@ class CustomDirectRLEnv(DirectRLEnv):
     post_physics_step_callback: Callable[[], None] | None = None
 
     def sim_step(self, render: bool = True):
+        sessions = getattr(self, "layout_sessions", None)
+        if sessions is not None and sessions.serving:
+            raise RuntimeError("use scene-local stepping while serving independent layouts")
         is_rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
 
         for _ in range(self.cfg.decimation):

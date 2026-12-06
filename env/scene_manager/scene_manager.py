@@ -51,6 +51,7 @@ class SceneManager:
         self.config = DictConfig({})
         self.background_config = DictConfig({})
         self.num_envs = num_envs
+        self.independent_layouts = False
         self.device = torch.device(device)
         self.env_spacing = env_spacing
         self.use_fabric = use_fabric
@@ -146,9 +147,10 @@ class SceneManager:
         if self.layout_manager is not None:
             self.layout_manager.update_env_seeds(seeds)
 
-    def initialize(self, sim: IsaacRLEnv):
+    def initialize(self, sim: IsaacRLEnv, *, independent_layouts=False):
         """Initialize the scene manager."""
         self.sim = sim
+        self.independent_layouts = independent_layouts
         self.env_origins = self.sim.scene.env_origins
 
         self._setup_background()
@@ -157,7 +159,13 @@ class SceneManager:
 
         for env_idx in range(self.num_envs):
             self._set_env_seed(env_idx)
-            if self.device.type == "cuda":
+            if independent_layouts:
+                self.reload_lights(env_idx)
+                self.reload_ground(env_idx)
+                self.reload_room(env_idx)
+                self.reload_table(env_idx)
+                self.spawn_scene_objects(env_idx)
+            elif self.device.type == "cuda":
                 # Create dynamic and articulation objects for CUDA
                 self.spawn_scene_objects(
                     env_id=env_idx,
@@ -222,10 +230,14 @@ class SceneManager:
         if not isinstance(env_ids, torch.Tensor):
             env_ids = torch.tensor(env_ids, device=self.device, dtype=torch.int32)
 
-        for env_id in env_ids:
-            env_id = int(env_id)
-            self._set_env_seed(env_id)
-            self.reload_env_scene(env_id)
+        if self.independent_layouts:
+            if not self.setup_scene:
+                raise RuntimeError("reloading assets requires closing the independent layout sessions")
+        else:
+            for env_id in env_ids:
+                env_id = int(env_id)
+                self._set_env_seed(env_id)
+                self.reload_env_scene(env_id)
 
         for obj in self.pending_initialization:
             obj.initialize()
@@ -409,6 +421,9 @@ class SceneManager:
             prim_path = inst_cfg.get("prim_path", None)
             physics_cfg = inst_cfg.get("physics", None) or {}
             obj_type = physics_cfg.get("type", "rigid")
+
+            if self.independent_layouts and obj_type in ("garment", "fluid"):
+                raise NotImplementedError(f"independent {obj_type} has no per-layout particle binding")
 
             # CUDA normally creates static geometry only on scene reload.  A
             # kinematic geometry owns a PhysX rigid body, so it is also created

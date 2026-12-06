@@ -19,6 +19,10 @@ class TaskEnv(BaseEnv):
         self.env_spacing = self.sim_config.scene.env_spacing
         self.device = self.sim_config.get("device", "cpu")
         self.dt = self.sim_config.dt
+        self.independent_layouts = bool(self.sim_config.get("independent_layouts", False))
+        self.layout_sessions = None
+        if self.independent_layouts and self.device != "cuda:0":
+            raise ValueError("independent layouts require native cuda:0 physics")
 
         # RobotManager must be created before BaseEnv.__init__ because it
         # provides the InteractiveSceneCfg used to launch the simulation.
@@ -112,6 +116,8 @@ class TaskEnv(BaseEnv):
             self.placement_monitor.end_action()
 
     def sim_step(self, render: bool = True):
+        if self.layout_sessions is not None and self.layout_sessions.serving:
+            raise RuntimeError("global stepping would advance idle layouts")
         if self.contact_monitor is not None:
             self.contact_monitor.capture_pre_step()
         return super().sim_step(render=render)
@@ -121,7 +127,14 @@ class TaskEnv(BaseEnv):
         super()._setup_scene(sim)
 
     def _post_setup_scene(self, sim):
-        self.scene_manager.initialize(sim)
+        self.scene_manager.initialize(sim, independent_layouts=self.independent_layouts)
+        if self.independent_layouts:
+            from env.environment.layout_sessions import LayoutSessions
+
+            self.layout_sessions = LayoutSessions(
+                self.stage, self.scene_manager.env_roots, self.dt, sim.sim, self.contact_monitor
+            )
+            sim.layout_sessions = self.layout_sessions
         if self.contact_monitor is not None:
             self.contact_monitor.start(sim, self.scene_manager, dt=self.dt, resolve=False)
         if self.placement_monitor is not None:
@@ -141,6 +154,8 @@ class TaskEnv(BaseEnv):
             self.camera_manager.update_env_seeds(self.env_seeds)
 
     def reset(self, seed: Any | None = None, options: dict[str, Any] | None = None):
+        if self.layout_sessions is not None and self.layout_sessions.serving:
+            raise RuntimeError("cannot reset a shared stage while serving layouts")
         super().reset(seed=seed, options=options)
         if self.contact_monitor is not None:
             self.contact_monitor.invalidate()
@@ -161,6 +176,8 @@ class TaskEnv(BaseEnv):
         self.robot_manager.control_robot(meta_control_list=meta_control_list)
 
     def close(self):
+        if self.layout_sessions is not None:
+            self.layout_sessions.close()
         if self.placement_monitor is not None:
             self.placement_monitor.stop()
         if self.contact_monitor is not None:

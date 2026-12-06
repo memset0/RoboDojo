@@ -384,11 +384,12 @@ class RewardManager:
             yield
             return
 
-        cur_step = int(cur_step)
+        common_step = int(cur_step)
         cur_epoch = getattr(monitor, "epoch", None)
         windows = {}
         for env_idx in env_idx_list:
             idx = int(env_idx)
+            cur_step = monitor.step_for_env(idx) if hasattr(monitor, "step_for_env") else common_step
             prev_epoch = self._contact_step_epoch[idx]
             prev_step = self._contact_last_step[idx]
             prev_window_start = self._contact_last_window_start[idx]

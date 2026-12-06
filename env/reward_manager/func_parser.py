@@ -539,7 +539,7 @@ class Func_Parser:
             return 0.0
 
         env_idx_int = int(env_idx)
-        cur_step = getattr(monitor, "current_step", None)
+        cur_step = monitor.step_for_env(env_idx_int) if hasattr(monitor, "step_for_env") else getattr(monitor, "current_step", None)
         cur_epoch = getattr(monitor, "epoch", None)
         eval_window = self._contact_eval_window.get(env_idx_int)
 

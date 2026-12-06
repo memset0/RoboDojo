@@ -254,7 +254,10 @@ class ContactMonitor:
     @property
     def current_step(self) -> int:
         """Return the latest physics step index tracked by the monitor."""
-        return int(self._step)
+        return max(self._steps, default=0)
+
+    def step_for_env(self, env_idx):
+        return self._steps[int(env_idx)]
 
     @property
     def epoch(self) -> int:
@@ -339,14 +342,15 @@ class ContactMonitor:
     # ------------------------------------------------------------------
     # Per-step capture
     # ------------------------------------------------------------------
-    def capture_pre_step(self):
+    def capture_pre_step(self, env_indices=None):
         """Sample the step that just completed, then record pre-step body states."""
-        self._sample_completed_step()
-        for env_idx in range(self.num_envs):
+        indices = range(self.num_envs) if env_indices is None else env_indices
+        self._sample_completed_step(indices)
+        for env_idx in indices:
             self._state_before_step[env_idx] = {
                 label: self._read_body_state(env_idx, label) for label in self.velocity_labels
             }
-        self._step += 1
+            self._steps[env_idx] += 1
 
     def get_body_state(self, env_idx: int, label: str):
         """Return the body state recorded before the latest step, or ``None``."""
@@ -377,7 +381,7 @@ class ContactMonitor:
         satisfying ``after_step < sample["step"] <= upto_step`` are returned
         without modifying the shared buffer.
         """
-        self._sample_completed_step()
+        self._sample_completed_step((int(env_idx),))
         key = frozenset((str(label_A), str(label_B)))
         lo = None if after_step is None else int(after_step)
         hi = None if upto_step is None else int(upto_step)
@@ -409,7 +413,7 @@ class ContactMonitor:
         """Return whether ``label_A`` and ``label_B`` have contacted since the last reset."""
         if not self.is_env_ready(env_idx):
             return False
-        self._sample_completed_step()
+        self._sample_completed_step((int(env_idx),))
         return frozenset((str(label_A), str(label_B))) in self._contacted_pairs[int(env_idx)]
 
     # ------------------------------------------------------------------
@@ -442,8 +446,8 @@ class ContactMonitor:
 
     def _clear_buffers(self):
         self._epoch += 1
-        self._step = 0
-        self._sampled_step = 0
+        self._steps = [0] * self.num_envs
+        self._sampled_steps = [0] * self.num_envs
         self._samples = [[] for _ in range(self.num_envs)]
         self._contacted_pairs = [set() for _ in range(self.num_envs)]
         self._pending_events = [[] for _ in range(self.num_envs)]
@@ -564,12 +568,13 @@ class ContactMonitor:
         in_contact = np.isfinite(forces) & (np.abs(forces) > 0.0)
         return positions[in_contact], forces[in_contact]
 
-    def _sample_completed_step(self):
+    def _sample_completed_step(self, env_indices=None):
         """Record the contacts of the latest completed step once."""
-        if self._step == 0 or self._sampled_step == self._step:
-            return
-        self._sampled_step = self._step
-        for env_idx in range(self.num_envs):
+        for env_idx in range(self.num_envs) if env_indices is None else env_indices:
+            step = self._steps[env_idx]
+            if self._sampled_steps[env_idx] == step:
+                continue
+            self._sampled_steps[env_idx] = step
             for label_A, label_B in self.contact_pairs:
                 key = frozenset((label_A, label_B))
                 positions, forces = self._read_step_contacts(env_idx, key)
@@ -581,7 +586,7 @@ class ContactMonitor:
                 self._samples[env_idx].append(
                     {
                         "pair": key,
-                        "step": self._step,
+                        "step": step,
                         "positions": positions,
                         "forces": forces,
                         "prev_positions": prev_positions,
@@ -655,7 +660,10 @@ class ContactMonitor:
         if previous is not None:
             previous()
         # Attribute contact-report events to the env step being simulated.
-        for env_idx, events in enumerate(self._pending_events):
-            for key, position, force in events:
-                self._step_events[env_idx].setdefault(key, []).append((position, force))
-        self._pending_events = [[] for _ in range(self.num_envs)]
+        for env_idx in range(self.num_envs):
+            self.finish_layout_step(env_idx)
+
+    def finish_layout_step(self, env_idx):
+        for key, position, force in self._pending_events[env_idx]:
+            self._step_events[env_idx].setdefault(key, []).append((position, force))
+        self._pending_events[env_idx].clear()
