@@ -130,6 +130,10 @@ class TaskEnv(BaseEnv):
         return super().sim_step(render=render)
 
     def _setup_scene(self, sim):
+        origins = self.sim_config.get("layout_origins_m")
+        if origins is not None:
+            from env.environment.layout_origins import place_layout_roots
+            place_layout_roots(sim.scene, origins)
         self.robot_manager.initialize(sim)
         super()._setup_scene(sim)
 
