@@ -88,6 +88,7 @@ class LayoutTensorViews:
             view.set_subspace_roots("/")
             self.views.append(view)
         self.serving = False
+        self.dirty_kinematics = set()
 
     def _parts(self, pattern):
         expressions = [pattern] if isinstance(pattern, str) else list(pattern)
@@ -126,10 +127,10 @@ class LayoutTensorViews:
         return self.views[i].create_rigid_contact_view(pattern, filter_patterns, max_contact_data_count)
 
     def update_articulations_kinematic(self):
-        if self.serving:
-            raise RuntimeError("use the active layout view for kinematic updates")
-        for view in self.views:
-            view.update_articulations_kinematic()
+        indices = sorted(self.dirty_kinematics) if self.serving else range(len(self.views))
+        for i in indices:
+            self.views[i].update_articulations_kinematic()
+        self.dirty_kinematics.clear()
 
     def invalidate(self):
         for view in self.views:

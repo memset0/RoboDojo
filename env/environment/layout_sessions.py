@@ -122,6 +122,7 @@ class LayoutSessions:
                 if self.monitor is not None:
                     self.monitor.finish_layout_step(slot)
                 self.ticks[slot] += 1
+                self.tensor_views.dirty_kinematics.add(slot)
         except Exception:
             self.failed = True
             raise

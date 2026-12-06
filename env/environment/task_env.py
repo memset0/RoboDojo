@@ -21,8 +21,12 @@ class TaskEnv(BaseEnv):
         self.dt = self.sim_config.dt
         self.independent_layouts = bool(self.sim_config.get("independent_layouts", False))
         self.layout_sessions = None
-        if self.independent_layouts and self.device != "cuda:0":
-            raise ValueError("independent layouts require native cuda:0 physics")
+        if self.independent_layouts:
+            if self.device != "cuda:0":
+                raise ValueError("independent layouts require native cuda:0 physics")
+            from carb.settings import get_settings
+            get_settings().set_int("/persistent/physics/numThreads", 0)
+            get_settings().set_bool("/physics/fabric/independentLayoutScenes", True)
 
         # RobotManager must be created before BaseEnv.__init__ because it
         # provides the InteractiveSceneCfg used to launch the simulation.
@@ -154,8 +158,8 @@ class TaskEnv(BaseEnv):
             self.camera_manager.update_env_seeds(self.env_seeds)
 
     def reset(self, seed: Any | None = None, options: dict[str, Any] | None = None):
-        if self.layout_sessions is not None and self.layout_sessions.serving:
-            raise RuntimeError("cannot reset a shared stage while serving layouts")
+        if self.layout_sessions is not None:
+            raise RuntimeError("a second collective reset would replace live layout state")
         super().reset(seed=seed, options=options)
         if self.contact_monitor is not None:
             self.contact_monitor.invalidate()
@@ -173,6 +177,8 @@ class TaskEnv(BaseEnv):
             self.placement_monitor.reset()
 
     def step(self, meta_control_list: List[ControlSeq]):
+        if self.layout_sessions is not None and self.layout_sessions.serving:
+            raise RuntimeError("use the selected layout for robot actions")
         self.robot_manager.control_robot(meta_control_list=meta_control_list)
 
     def close(self):

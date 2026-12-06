@@ -257,6 +257,9 @@ class SceneManager:
         followed by unrendered physics steps so bodies can settle before the
         next group is placed.
         """
+        sessions = getattr(self.sim, "layout_sessions", None)
+        if sessions is not None and sessions.serving:
+            raise RuntimeError("collective pose restoration would disturb serving layout sessions")
         for env_idx in env_idx_list:
             if self._tables[env_idx] is not None:
                 self._tables[env_idx].apply_saved_pose()
